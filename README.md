@@ -49,10 +49,10 @@ file format and reading bytes.
 
 | | Capability | What you get |
 | --- | --- | --- |
-| 🪟 | **Windows PE analysis** | x86/x64 disassembly (Capstone), function discovery, imports/exports, 1,500+ functions per binary, string extraction with xrefs |
-| 🍎 | **iOS Mach-O / `.ipa`** | Fat/thin slices, ARM64 function discovery, `__cstring`, symbols, **FairPlay encryption detection** (`cryptid`) |
+| 🪟 | **Windows PE analysis** | x86/x64 disassembly (Capstone), function discovery backed by `.pdata` and Control Flow Guard tables, imports (incl. delay-load)/exports, 1,500+ functions per binary, string extraction with xrefs |
+| 🍎 | **iOS Mach-O / `.ipa`** | Fat/thin slices, embedded frameworks and app extensions, ARM64 function discovery, `__cstring`, symbols, **FairPlay encryption detection** (`cryptid`) |
 | 🤖 | **Android `.apk` / `.dex`** | Decoded binary `AndroidManifest.xml` (package, SDK, permissions, exported components) **plus a method-level DEX call graph** from Dalvik `invoke` bytecode |
-| 🐧 | **Linux ELF / `.so`** | Sections, symbols, entry point, function discovery for ARM64/x86-64 |
+| 🐧 | **Linux ELF / `.so`** | Sections, symbols, entry point, imports, function discovery for ARM64, ARM/Thumb and x86-64 |
 | 🔍 | **Call graphs** | Direct / tail / thunk edges, inter-procedural register/stack value sets, and a vtable inventory with RTTI class names |
 | 🧮 | **Diff engine** | Compare two builds: added/removed functions and edges, "similar" matching, ignore-thunks mode |
 | 📊 | **Interactive graphs** | Force-directed SVG in the desktop app, export to SVG/PNG, diff graph mode |
@@ -131,6 +131,7 @@ Expected: seven `PASS` lines and `all ui checks passed`.
 src/reversesuite/
   formats/      pe.py  macho.py  elf.py  dex.py  dexgraph.py  axml.py  container.py
   loader.py     format detection + section/segment model
+  pe_code.py    PE code discovery: start tables, packed/.NET/no-code detection
   disasm.py     Capstone wrapper (x86 / x86-64 / ARM64)
   functions.py  prologue heuristics + symbol/export seeding
   strings.py    ASCII/UTF-16 extraction with xrefs

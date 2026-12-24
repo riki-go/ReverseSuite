@@ -6,23 +6,8 @@ import struct
 from .base import BinaryImage, BinaryLoader, SectionInfo, build_image
 from .. import loader
 
-MACHINE_X86 = 0x14C
-MACHINE_X64 = 0x8664
-MACHINE_ARM = 0x1C0
-MACHINE_ARM64 = 0xAA64
-
 PE32_MAGIC = 0x10B
 PE32P_MAGIC = 0x20B
-
-
-def _arch(machine: int) -> str:
-    if machine == MACHINE_X64:
-        return "x64"
-    if machine == MACHINE_ARM64:
-        return "arm64"
-    if machine == MACHINE_ARM:
-        return "arm"
-    return "x86"
 
 
 def load(data: bytes) -> BinaryImage:
@@ -40,9 +25,9 @@ def load(data: bytes) -> BinaryImage:
                     s.raw_size, bool(s.characteristics & 0x20000000))
         for s in raw
     ]
-    text = next((s for s in raw if s.name == ".text"), None)
+    text = loader.code_section(data)
     if text is None:
-        raise loader.LoadError("pe.text.missing", "no .text section", 0)
+        raise loader.LoadError("pe.text.missing", "no code section", 0)
     code = data[text.raw_ptr:text.raw_ptr + text.raw_size]
 
     entry = text.virtual_address + (entry_rva - text.virtual_address) if entry_rva else None
@@ -57,7 +42,7 @@ def load(data: bytes) -> BinaryImage:
         else struct.unpack_from("<H", data, e + 24 + 68)[0],
     }
     return build_image(
-        format="pe", arch=_arch(machine), bits=bits, sections=sections,
+        format="pe", arch=loader.arch(data) or "unknown", bits=bits, sections=sections,
         entry=entry, code=code, code_va=text.virtual_address,
         exports=exports, imports=imports, symbols=symbols, metadata=meta,
         target_kind="pe",

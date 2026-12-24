@@ -242,28 +242,41 @@ class ImportEntry:
                 "name": self.name, "ordinal": self.ordinal}
 
 
+def _import_descriptors(data: bytes, sections: List[Section], e_lfanew: int):
+    """(name, lookup table, IAT) RVAs from the import and delay-import directories."""
+    for index, stride in ((1, 20), (13, 32)):
+        rva, size = _data_dir(data, e_lfanew, index)
+        cur = _rva_to_off(sections, rva) if rva and size else None
+        count = 0
+        while cur is not None and cur + stride <= len(data) and count < MAX_IMPORT_DLLS:
+            if index == 1:
+                name, lookup, iat = _u32(data, cur + 12), _u32(data, cur), _u32(data, cur + 16)
+                lookup = lookup or iat
+            else:
+                if not _u32(data, cur) & 1:  # old format with VAs instead of RVAs
+                    break
+                name, iat, lookup = _u32(data, cur + 4), _u32(data, cur + 12), _u32(data, cur + 16)
+            if not name:
+                break
+            yield name, lookup, iat
+            cur += stride
+            count += 1
+
+
 def imports(data: bytes) -> List[ImportEntry]:
     """Import directory -> IAT slot address (normalised space) + module/name."""
     try:
         sections = sections_of(data)
         e_lfanew = _u32(data, 0x3C)
-        rva, size = _data_dir(data, e_lfanew, 1)
         magic = _u16(data, e_lfanew + 24)
     except Exception:
         return []
-    if not rva or not size:
-        return []
-    off = _rva_to_off(sections, rva)
-    if off is None:
-        return []
     width = 8 if magic == PE32P_MAGIC else 4
-    text_rva = next((s.virtual_address for s in sections if s.name == ".text"), 0)
+    text_rva = code_rva(data)
     norm = lambda value: 0x1000 + (value - text_rva)  # noqa: E731
     out: List[ImportEntry] = []
-    cur = off
-    while cur + 20 <= len(data) and len(out) < MAX_IMPORT_ENTRIES:
-        name_rva = _u32(data, cur + 12)
-        if name_rva == 0:
+    for name_rva, lookup_rva, iat_rva in _import_descriptors(data, sections, e_lfanew):
+        if len(out) >= MAX_IMPORT_ENTRIES:
             break
         name_off = _rva_to_off(sections, name_rva)
         if name_off is None or name_off >= len(data):
@@ -272,9 +285,7 @@ def imports(data: bytes) -> List[ImportEntry]:
         if end < 0:
             break
         module = data[name_off:end].decode("latin-1")
-        lookup_rva = _u32(data, cur) or _u32(data, cur + 16)
         lookup_off = _rva_to_off(sections, lookup_rva) if lookup_rva else None
-        iat_rva = _u32(data, cur + 16)
         if lookup_off is not None and iat_rva:
             idx = 0
             while lookup_off + width <= len(data) and idx < MAX_IMPORT_ENTRIES:
@@ -297,7 +308,6 @@ def imports(data: bytes) -> List[ImportEntry]:
                                            data[hint_off + 2:stop].decode("latin-1")))
                 idx += 1
                 lookup_off += width
-        cur += 20
     return out
 
 
@@ -343,44 +353,81 @@ def sections(data: bytes) -> List[Section]:
     return out
 
 
+MACHINE_ARCH = {0x14C: "x86", 0x8664: "x64", 0xAA64: "arm64", 0x1C0: "arm", 0x1C4: "thumb"}
+
+
+def arch(data: bytes) -> Optional[str]:
+    """Logical architecture name for the COFF machine field, None when unknown."""
+    return MACHINE_ARCH.get(_u16(data, _u32(data, 0x3C) + 4))
+
+
+def pointer_size(data: bytes) -> int:
+    return 8 if _u16(data, _u32(data, 0x3C) + 24) == PE32P_MAGIC else 4
+
+
+def image_base(data: bytes) -> int:
+    e = _u32(data, 0x3C)
+    if pointer_size(data) == 8:
+        return struct.unpack_from("<Q", data, e + 48)[0]
+    return _u32(data, e + 52)
+
+
+def code_section(data: bytes) -> Optional[Section]:
+    """.text, else the section holding the entry point or an exported function.
+
+    Packers and some linkers do not use the name .text.
+    """
+    found = [s for s in sections(data) if s.raw_size]
+    for sec in found:
+        if sec.name == ".text":
+            return sec
+    e = _u32(data, 0x3C)
+    wanted = [_u32(data, e + 40)]
+    exp_rva, exp_size = _data_dir(data, e, 0)
+    exp_off = _rva_to_off(found, exp_rva) if exp_rva and exp_size else None
+    if exp_off is not None and exp_off + 40 <= len(data):
+        funcs_off = _rva_to_off(found, _u32(data, exp_off + 28))
+        if _u32(data, exp_off + 20) and funcs_off is not None and funcs_off + 4 <= len(data):
+            wanted.append(_u32(data, funcs_off))
+    for rva in wanted:
+        for sec in found:
+            if rva and sec.characteristics & 0x20000000 and (
+                    sec.virtual_address <= rva < sec.virtual_address + sec.raw_size):
+                return sec
+    return None
+
+
+def code_rva(data: bytes) -> int:
+    """RVA that maps to 0x1000 in the normalised space; without code, RVAs stay as they are."""
+    sec = code_section(data)
+    return sec.virtual_address if sec is not None else 0x1000
+
+
+def va_delta(data: bytes) -> int:
+    """image VA - normalised address, for absolute operands."""
+    return image_base(data) + code_rva(data) - 0x1000
+
+
 def text_bytes(data: bytes) -> bytes:
-    """Return the raw bytes of the .text section."""
-    e = struct.unpack_from("<I", data, 0x3C)[0]
-    n = struct.unpack_from("<H", data, e + 6)[0]
-    o = struct.unpack_from("<H", data, e + 20)[0]
-    table = e + 4 + 20 + o
-    for i in range(n):
-        off = table + i * 40
-        if data[off:off + 8].rstrip(b"\x00") == b".text":
-            rs, rp = struct.unpack_from("<II", data, off + 16)
-            return data[rp:rp + rs]
-    raise ValueError("no .text section")
+    """Return the raw bytes of the code section."""
+    sec = code_section(data)
+    if sec is None:
+        raise ValueError("no code section")
+    return data[sec.raw_ptr:sec.raw_ptr + sec.raw_size]
+
 
 def export_addresses(data: bytes) -> list[int]:
     """Map export RVAs into the disassembly address space (0x1000 + offset in .text)."""
     e = struct.unpack_from("<I", data, 0x3C)[0]
-    n = struct.unpack_from("<H", data, e + 6)[0]
-    o = struct.unpack_from("<H", data, e + 20)[0]
-    magic = struct.unpack_from("<H", data, e + 24)[0]
-    dir_base = e + 24 + (96 if magic == 0x10B else 112)
-    exp_rva, exp_size = struct.unpack_from("<II", data, dir_base)
-    if not exp_rva or not exp_size:
+    exp_rva, exp_size = _data_dir(data, e, 0)
+    text = code_section(data)
+    if not exp_rva or not exp_size or text is None:
         return []
-    table = e + 4 + 20 + o
-    text_vaddr = None
-    text_size = 0
-    exp_off = None
-    for i in range(n):
-        off = table + i * 40
-        name = data[off:off + 8].rstrip(b"\x00")
-        vsize, vaddr = struct.unpack_from("<II", data, off + 8)
-        rsize, roff = struct.unpack_from("<II", data, off + 16)
-        if name == b".text":
-            text_vaddr, text_size = vaddr, rsize
-        if vaddr <= exp_rva < vaddr + max(vsize, rsize):
-            exp_off = roff + (exp_rva - vaddr)
-    if text_vaddr is None or exp_off is None or exp_off + 40 > len(data):
+    text_vaddr, text_size = text.virtual_address, text.raw_size
+    exp_off = _rva_to_off(sections(data), exp_rva)
+    if exp_off is None or exp_off + 40 > len(data):
         return []
+    forwarders = range(exp_rva, exp_rva + exp_size)
     count = struct.unpack_from("<I", data, exp_off + 24)[0]
     funcs_rva = struct.unpack_from("<I", data, exp_off + 28)[0]
     if not funcs_rva:
@@ -392,7 +439,7 @@ def export_addresses(data: bytes) -> list[int]:
         if pos + 4 > len(data):
             break
         rva = struct.unpack_from("<I", data, pos)[0]
-        if not rva or rva < text_vaddr:
+        if not rva or rva < text_vaddr or rva in forwarders:
             continue
         offset = rva - text_vaddr
         if offset < text_size:

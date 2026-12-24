@@ -160,8 +160,9 @@ th{background:#f7f7f7}.muted{color:#666}
       lines.push("status: " + doc.status + "   size: " + doc.target.size + " bytes");
       lines.push("findings: " + doc.findings.length +
         (doc.findings_total ? " (showing first " + doc.findings.length + " of " + doc.findings_total + ")" : ""));
-      lines.push("functions: " + doc.graph.nodes.length);
-      lines.push("edges: " + doc.graph.edges.length + " (imports " + (doc.graph.import_calls || 0) + ", indirect " + (doc.graph.indirect_calls || 0) + ")");
+      lines.push("functions: " + (doc.counts ? (doc.counts["function"] || 0) : doc.graph.nodes.length));
+      if (doc.counts) lines.push("strings: " + (doc.counts["string"] || 0));
+      else lines.push("edges: " + doc.graph.edges.length + " (imports " + (doc.graph.import_calls || 0) + ", indirect " + (doc.graph.indirect_calls || 0) + ")");
       if (doc.dex_graph) {
         lines.push("dex graph: " + doc.dex_graph.stats.methods + " nodes / " + doc.dex_graph.stats.edges +
           " edges (" + doc.dex_graph.stats.hidden_framework + " framework calls hidden)");

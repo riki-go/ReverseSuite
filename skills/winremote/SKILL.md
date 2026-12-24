@@ -7,14 +7,18 @@ description: Control this Windows desktop from an agent: snapshot, click, type, 
 
 ## Manual start only
 
-The server no longer starts automatically: the scheduled task `OpenClaw-WinRemoteMCP`
-is **disabled** and the process is not running. Start it only when the user asks:
+The server never starts automatically. It runs from the task
+`OpenClaw-WinRemoteOnDemand`, which has **no time or logon trigger** - it only starts
+when it is run explicitly. Start/stop it on request:
 
 ```powershell
-schtasks /run /tn "OpenClaw-WinRemoteMCP"   # start  -> listens on 127.0.0.1:8095
-schtasks /change /tn "OpenClaw-WinRemoteMCP" /disable   # stop autostart (already set)
-Stop-Process -Name winremote-mcp -Force      # stop the running server
+schtasks /run /tn "OpenClaw-WinRemoteOnDemand"    # start -> listens on 127.0.0.1:8095
+Stop-Process -Name winremote-mcp -Force           # stop the running server
 ```
+
+The action must be `cmd /c "<exe>" --port 8095 > <log> 2>&1`; running the exe bare
+starts stdio mode and never opens the HTTP port. Do not toggle the task between
+enabled/disabled to start it - disabling stops the running instance.
 
 ## Overview
 

@@ -1,6 +1,8 @@
 """CLI: analyze a PE file and print canonical JSON (stdout only)."""
 from __future__ import annotations
 
+from dataclasses import replace
+
 import argparse
 import sys
 
@@ -12,6 +14,7 @@ import shutil
 
 from . import functions as functions_mod
 from . import callgraph as callgraph_mod
+from . import pe_code
 from . import diff as diff_mod
 from . import api as api_mod
 from . import report as report_mod
@@ -210,15 +213,16 @@ def main(argv: list[str] | None = None) -> int:
             return EXIT_USAGE
         try:
             items = strings_mod.extract(data, args.min_length)
-            text = loader.text_bytes(data)
+            code = loader.code_section(data)
+            text = loader.text_bytes(data) if code else b""
         except Exception as exc:
             print(f"cannot scan strings: {exc}", file=sys.stderr)
             return EXIT_FAILED
         reason = None if args.no_xref else strings_mod.xref_skip_reason(len(text))
         if not args.no_xref and reason is None:
-            xrefs = strings_mod.find_xrefs(text, items, workers=args.workers)
-            items = [strings_mod.ExtractedString(s.address, s.value, s.encoding, s.section, s.length,
-                                                 xrefs.get(s.address, ())) for s in items]
+            xrefs = strings_mod.find_xrefs(text, items, workers=args.workers,
+                                           arch=loader.arch(data) or "", delta=loader.va_delta(data))
+            items = [replace(s, xrefs=xrefs.get(s.address, ())) for s in items]
         payload = {
             "count": len(items),
             "ascii": sum(1 for s in items if s.encoding == "ascii"),
@@ -245,15 +249,13 @@ def main(argv: list[str] | None = None) -> int:
             print(f"cannot read input: {exc}", file=sys.stderr)
             return EXIT_USAGE
         try:
-            text = loader.text_bytes(data)
-            exports = loader.export_addresses(data)
+            code = pe_code.survey(data, limit_bytes=args.limit_bytes or 0)
         except Exception as exc:
             print(f"cannot locate sections: {exc}", file=sys.stderr)
             return EXIT_FAILED
-        if args.limit_bytes:
-            text = text[: args.limit_bytes]
-        found = functions_mod.discover(text, exports=exports)
-        found = found[: args.max_functions]
+        for diag in code.diagnostics:
+            print(f"{diag.code}: {diag.message}", file=sys.stderr)
+        found = code.functions[: args.max_functions]
         payload = {"count": len(found), "functions": [f.as_dict() for f in found]}
         if args.json:
             sys.stdout.write(json.dumps(payload) + chr(10))
@@ -276,6 +278,9 @@ def main(argv: list[str] | None = None) -> int:
             return EXIT_USAGE
         try:
             text = loader.text_bytes(data)
+            arch = loader.arch(data)
+            if arch is None:
+                raise ValueError("unsupported machine type")
         except Exception as exc:
             print(f"cannot locate .text: {exc}", file=sys.stderr)
             return EXIT_FAILED
@@ -288,7 +293,7 @@ def main(argv: list[str] | None = None) -> int:
         file_sha = hashlib.sha256(data).hexdigest()
         cache = cache_mod.Cache(__import__("pathlib").Path(args.cache_dir)) if args.cache_dir else None
         key = cache_mod.make_key(file_sha, mode="disasm", slim=args.slim, gzip=args.gzip,
-                                 limit=args.limit_bytes) if cache else ""
+                                 limit=args.limit_bytes, arch=arch, resync=True) if cache else ""
         if cache is not None:
             hit = cache.get(key)
             if hit is not None:
@@ -297,7 +302,7 @@ def main(argv: list[str] | None = None) -> int:
                                              "file_bytes": os.path.getsize(args.out)}) + chr(10))
                 return EXIT_OK
         try:
-            summary = disasm.write_stream(text, __import__("pathlib").Path(args.out), args.gzip, args.slim, workers=args.workers)
+            summary = disasm.write_stream(text, __import__("pathlib").Path(args.out), args.gzip, args.slim, workers=args.workers, arch=arch)
         except Exception as exc:
             print(f"internal error: {exc.__class__.__name__}", file=sys.stderr)
             return EXIT_INTERNAL
@@ -369,29 +374,24 @@ def main(argv: list[str] | None = None) -> int:
                    "xref_skipped": None}
     if result.status != "failed":
         try:
-            text = loader.text_bytes(data)
-            exports = loader.export_addresses(data)
-            fn_reason = functions_mod.skip_reason(len(text))
-            if fn_reason is None:
-                found = functions_mod.discover(text, exports=exports, entry=functions_mod.entry_point(data))
-            else:
-                found = []
-                result.diagnostics.append(schema.Diagnostic(
-                    functions_mod.FUNCTION_SKIP_TEXT_TOO_LARGE, "function discovery skipped", "info",
-                    {"text_bytes": len(text), "cap": functions_mod.MAX_FUNCTION_TEXT_BYTES}))
+            code = pe_code.survey(data)
+            text, found = code.text, code.functions
+            result.diagnostics.extend(code.diagnostics + pe_code.graph_diagnostics(code, bool(args.valueflow)))
+            if code.degraded:
+                result.status = "degraded"
             items = strings_mod.extract(data, args.min_string_length)
             reason = strings_mod.xref_skip_reason(len(text)) or ("disabled" if args.no_xref else None)
             if reason is None:
-                xrefs = strings_mod.find_xrefs(text, items, workers=args.workers)
-                items = [strings_mod.ExtractedString(s.address, s.value, s.encoding, s.section, s.length,
-                                                     xrefs.get(s.address, ())) for s in items]
+                xrefs = (strings_mod.find_xrefs(text, items, workers=args.workers, arch=code.arch,
+                                                delta=loader.va_delta(data)) if code.graph_supported else {})
+                items = [replace(s, xrefs=xrefs.get(s.address, ())) for s in items]
             else:
                 result.diagnostics.append(schema.Diagnostic(
                     strings_mod.XREF_SKIP_TEXT_TOO_LARGE, "xref pass skipped", "info",
                     {"text_bytes": len(text), "cap": strings_mod.MAX_XREF_TEXT_BYTES,
                      "reason": reason}))
             graph = (callgraph_mod.build(data, funcs=found, use_valueflow=bool(args.valueflow))
-                     if found else callgraph_mod.CallGraph())
+                     if found and code.graph_supported else callgraph_mod.CallGraph())
             result.findings.extend(schema.enforce_rules(
                 functions_mod.to_findings(found) + strings_mod.to_findings(items) + callgraph_mod.to_findings(graph)))
             extra = {"functions": len(found), "strings": len(items),
@@ -408,7 +408,8 @@ def main(argv: list[str] | None = None) -> int:
         if args.disasm_out:
             try:
                 summary = disasm.write_stream(text, __import__("pathlib").Path(args.disasm_out),
-                                              False, False, workers=args.workers)
+                                              False, False, workers=args.workers,
+                                              arch=code.arch or "x64")
                 extra["disasm"] = summary
             except Exception as exc:
                 result.diagnostics.append(schema.Diagnostic(

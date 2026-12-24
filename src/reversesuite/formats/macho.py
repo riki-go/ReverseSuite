@@ -18,6 +18,7 @@ LC_SEGMENT = 0x1
 LC_SEGMENT_64 = 0x19
 LC_SYMTAB = 0x2
 LC_ENCRYPTION_INFO = 0x21
+LC_FUNCTION_STARTS = 0x26
 LC_ENCRYPTION_INFO_64 = 0x2C
 LC_MAIN = 0x80000028
 LC_UNIXTHREAD = 0x5
@@ -30,6 +31,8 @@ CPU_TYPE_ARM64 = 0x0100000C
 MAX_LOAD_COMMANDS = 8192
 MAX_SECTIONS = 512
 MAX_SYMBOLS = 200000
+MAX_NAME = 4096
+MAX_FUNCTION_STARTS = 2000000
 
 
 def is_macho(data: bytes) -> bool:
@@ -47,6 +50,27 @@ def _arch(cputype: int) -> str:
 
 def _cstr(raw: bytes) -> str:
     return raw.split(b"\x00", 1)[0].decode("latin-1", "replace")
+
+
+def _function_starts(blob: bytes, offset: int, size: int, text_vmaddr: int) -> List[int]:
+    """Decode LC_FUNCTION_STARTS: ULEB128 deltas from __TEXT, terminated by 0."""
+    out: List[int] = []
+    pos, end = offset, min(offset + size, len(blob))
+    address = text_vmaddr
+    while pos < end and len(out) < MAX_FUNCTION_STARTS:
+        delta = shift = 0
+        while pos < end:
+            byte = blob[pos]
+            pos += 1
+            delta |= (byte & 0x7F) << shift
+            shift += 7
+            if not byte & 0x80 or shift > 63:
+                break
+        if not delta:
+            break
+        address += delta
+        out.append(address)
+    return out
 
 
 def slice_offsets(data: bytes) -> List[Tuple[int, int, int]]:
@@ -90,10 +114,11 @@ def load(data: bytes, slice_index: Optional[int] = None) -> BinaryImage:
         slices = sorted(slices, key=lambda item: order.get(item[0], 9))
     cputype, offset, size = slices[0]
     blob = data[offset:offset + size]
-    return _load_thin(blob, cputype)
+    return _load_thin(blob, cputype, offset, len(slice_offsets(data)))
 
 
-def _load_thin(blob: bytes, cputype: int) -> BinaryImage:
+def _load_thin(blob: bytes, cputype: int, base: int = 0, slice_count: int = 1) -> BinaryImage:
+    """Parse one slice; `base` is its offset in the file, so raw offsets stay file offsets."""
     if len(blob) < 28:
         raise FormatError("macho.header.truncated", "Mach-O header truncated")
     magic = struct.unpack_from("<I", blob, 0)[0]
@@ -114,6 +139,7 @@ def _load_thin(blob: bytes, cputype: int) -> BinaryImage:
     cryptid = 0
     encrypted_range = (0, 0)
     text_vmaddr: Optional[int] = None
+    starts_range = (0, 0)
 
     cur = header_size
     index = 0
@@ -158,7 +184,7 @@ def _load_thin(blob: bytes, cputype: int) -> BinaryImage:
                 if ssize == 0 or foff + ssize > len(blob):
                     continue
                 executable = bool(flags & 0x80000000) or sectname in ("__text", "__stubs", "__stub_helper")
-                sections.append(SectionInfo(index, f"{seg_of_sect},{sectname}", addr, ssize, foff, ssize, executable))
+                sections.append(SectionInfo(index, f"{seg_of_sect},{sectname}", addr, ssize, base + foff, ssize, executable))
                 index += 1
         elif cmd == LC_SYMTAB:
             if cur + 24 <= len(blob):
@@ -167,7 +193,10 @@ def _load_thin(blob: bytes, cputype: int) -> BinaryImage:
         elif cmd in (LC_ENCRYPTION_INFO, LC_ENCRYPTION_INFO_64):
             if cur + 20 <= len(blob):
                 _cryptoff, _cryptsize, cryptid = struct.unpack_from("<III", blob, cur + 8)
-                encrypted_range = (_cryptoff, _cryptsize)
+                encrypted_range = (base + _cryptoff, _cryptsize)
+        elif cmd == LC_FUNCTION_STARTS:
+            if cur + 16 <= len(blob):
+                starts_range = struct.unpack_from("<II", blob, cur + 8)
         elif cmd == LC_MAIN:
             if cur + 16 <= len(blob):
                 entry_off = struct.unpack_from("<Q", blob, cur + 8)[0]
@@ -184,13 +213,21 @@ def _load_thin(blob: bytes, cputype: int) -> BinaryImage:
     if code_sec is None:
         raise FormatError("macho.text.missing", "no executable section found")
 
-    code = blob[code_sec.raw_ptr:code_sec.raw_ptr + code_sec.raw_size]
+    code_off = code_sec.raw_ptr - base
+    code = blob[code_off:code_off + code_sec.raw_size]
 
     entry = None
     if entry_off is not None and text_vmaddr is not None:
         entry = text_vmaddr + entry_off
 
+    starts: List[int] = []
+    if starts_range[1] and text_vmaddr is not None:
+        starts = _function_starts(blob, starts_range[0], starts_range[1], text_vmaddr)
+        if cputype == CPU_TYPE_ARM:
+            starts = [addr & ~1 for addr in starts]  # bit 0 marks Thumb
+
     symbols: List[Tuple[int, str]] = []
+    undefined: List[str] = []
     if symtab:
         symoff, nsyms, stroff, strsize = symtab
         if symoff + nsyms * (16 if is64 else 12) <= len(blob) and stroff + strsize <= len(blob):
@@ -201,8 +238,14 @@ def _load_thin(blob: bytes, cputype: int) -> BinaryImage:
                     n_strx, n_type, n_sect, _desc, n_value = struct.unpack_from("<IBBHQ", blob, pos)
                 else:
                     n_strx, n_value, n_type, n_sect, _desc = struct.unpack_from("<IIBBH", blob, pos)
-                if n_value and (n_type & 0x0E) in (0x0E, 0x02):
-                    name = _cstr(strtab[n_strx:]) if n_strx < len(strtab) else ""
+                if n_type & 0xE0:
+                    continue  # debugger (stab) entry
+                if n_type & 0x0E == 0 and n_type & 0x01 and not n_value:
+                    name = _cstr(strtab[n_strx:n_strx + MAX_NAME]) if n_strx < len(strtab) else ""
+                    if name:
+                        undefined.append(name)
+                elif n_value and (n_type & 0x0E) in (0x0E, 0x02):
+                    name = _cstr(strtab[n_strx:n_strx + MAX_NAME]) if n_strx < len(strtab) else ""
                     if name:
                         symbols.append((n_value, name))
     symbols.sort(key=lambda item: (item[0], item[1]))
@@ -216,7 +259,7 @@ def _load_thin(blob: bytes, cputype: int) -> BinaryImage:
         "bitcode": has_bitcode,
         "segments": [seg[0] for seg in segments],
         "cputype": "0x%08x" % cputype,
-        "fat_slices": len(slice_offsets(blob)) if len(blob) >= 8 else 1,
+        "fat_slices": slice_count,
         "uuid": "",
     }
     diagnostics = []
@@ -229,8 +272,9 @@ def _load_thin(blob: bytes, cputype: int) -> BinaryImage:
     return build_image(
         format="macho", arch=_arch(cputype), bits=64 if is64 else 32, sections=sections,
         entry=entry, code=code, code_va=code_sec.va,
-        exports=[addr for addr, _n in symbols], imports=[n for _a, n in symbols if n.startswith("_")],
+        exports=[addr for addr, _n in symbols], imports=sorted(set(undefined)),
         symbols=symbols, metadata=meta, diagnostics=diagnostics, target_kind="macho",
+        function_starts=starts,
     )
 
 

@@ -36,6 +36,8 @@ def engine_kwargs(arch: str = "x64") -> tuple:
         return (capstone.CS_ARCH_ARM64, capstone.CS_MODE_ARM)
     if arch == "arm":
         return (capstone.CS_ARCH_ARM, capstone.CS_MODE_ARM | capstone.CS_MODE_LITTLE_ENDIAN)
+    if arch == "thumb":
+        return (capstone.CS_ARCH_ARM, capstone.CS_MODE_THUMB | capstone.CS_MODE_LITTLE_ENDIAN)
     raise ValueError(f"unsupported architecture: {arch}")
 
 
@@ -46,16 +48,34 @@ def make_engine(arch: str = "x64", detail: bool = False) -> capstone.Cs:
     return md
 
 
-def iter_instructions(blob: bytes, base: int = BASE_ADDRESS, md: Optional[capstone.Cs] = None) -> Iterator[capstone.CsInsn]:
+@contextmanager
+def resync(engine: capstone.Cs):
+    """Continue after bytes that do not decode.
+
+    Code sections embed jump tables and literal pools; without skipdata capstone
+    stops at the first bad byte and the rest of the window is lost silently.
+    """
+    engine.skipdata = True
+    try:
+        yield engine
+    finally:
+        engine.skipdata = False
+
+
+def iter_instructions(blob: bytes, base: int = BASE_ADDRESS, md: Optional[capstone.Cs] = None,
+                      data: bool = False, window: int = WINDOW) -> Iterator[capstone.CsInsn]:
+    """Linear sweep. data=True also yields undecodable bytes as `.byte` items (id 0)."""
     engine = md or make_engine()
-    for start in range(0, len(blob), WINDOW):
-        piece = blob[start:start + WINDOW]
-        pbase = base + start
-        pend = pbase + len(piece)
-        for insn in engine.disasm(piece, pbase):
-            if insn.address + insn.size > pend:
-                break
-            yield insn
+    with resync(engine):
+        for start in range(0, len(blob), window):
+            piece = blob[start:start + window]
+            pbase = base + start
+            pend = pbase + len(piece)
+            for insn in engine.disasm(piece, pbase):
+                if insn.address + insn.size > pend:
+                    break
+                if insn.id or data:
+                    yield insn
 
 
 def format_line(insn: capstone.CsInsn, slim: bool = False) -> bytes:
@@ -79,7 +99,7 @@ def open_writer(path: Path, use_gzip: bool = False):
 
 def _window_lines(payload):
     """Worker: decode one fixed window and return serialized JSONL bytes."""
-    blob, base, slim = payload
+    blob, base, slim = payload[:3]
     if len(payload) > 3:
         arch = payload[3]
         engine = make_engine(arch)
@@ -87,10 +107,11 @@ def _window_lines(payload):
         engine = make_engine()
     out = bytearray()
     end = base + len(blob)
-    for insn in engine.disasm(blob, base):
-        if insn.address + insn.size > end:
-            break
-        out += format_line(insn, slim)
+    with resync(engine):
+        for insn in engine.disasm(blob, base):
+            if insn.address + insn.size > end:
+                break
+            out += format_line(insn, slim)
     return bytes(out)
 
 
@@ -100,8 +121,8 @@ def _windows(blob: bytes):
 
 
 def write_stream_parallel(blob: bytes, out_path: Path, use_gzip: bool = False, slim: bool = False,
-                          workers: int = 2) -> dict:
-    tasks = [(piece, base, slim) for piece, base in _windows(blob)]
+                          workers: int = 2, arch: str = "x64") -> dict:
+    tasks = [(piece, base, slim, arch) for piece, base in _windows(blob)]
     started = time.perf_counter()
     count = 0
     written = 0
@@ -129,15 +150,15 @@ def write_stream_parallel(blob: bytes, out_path: Path, use_gzip: bool = False, s
     return result
 
 def write_stream(blob: bytes, out_path: Path, use_gzip: bool = False, slim: bool = False,
-                 md: Optional[capstone.Cs] = None, workers: int = 1) -> dict:
+                 md: Optional[capstone.Cs] = None, workers: int = 1, arch: str = "x64") -> dict:
     if workers and workers > 1:
-        return write_stream_parallel(blob, out_path, use_gzip, slim, workers)
-    engine = md or make_engine()
+        return write_stream_parallel(blob, out_path, use_gzip, slim, workers, arch)
+    engine = md or make_engine(arch)
     count = 0
     written = 0
     started = time.perf_counter()
     with open_writer(out_path, use_gzip) as fh:
-        for insn in iter_instructions(blob, BASE_ADDRESS, engine):
+        for insn in iter_instructions(blob, BASE_ADDRESS, engine, data=True):
             line = format_line(insn, slim)
             fh.write(line)
             written += len(line)

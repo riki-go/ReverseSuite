@@ -19,10 +19,13 @@ class ValueflowTests(unittest.TestCase):
         self.assertEqual(edge.callee, 0x1970)
         self.assertEqual(edge.via, 0x1378)
 
-    def test_only_one_site_resolved_by_valueflow(self):
-        self.assertEqual(self.graph.valueflow_resolved, 1)
+    def test_sites_resolved_by_valueflow(self):
+        # 0x138b, and 0x16eb: `lea r8, [0x1650]; jmp 0x16dd; call r8`, whose target is
+        # a function only the exception table names.
+        self.assertEqual(self.graph.valueflow_resolved, 2)
+        self.assertIn((0x16EB, 0x1650), [(e.site, e.callee) for e in self.graph.edges])
         resolved = [e for e in self.graph.edges if e.kind == callgraph.KIND_INDIRECT_RESOLVED]
-        self.assertEqual(len(resolved), 17)
+        self.assertEqual(len(resolved), 18)
 
     def test_every_resolved_target_is_a_node(self):
         nodes = set(self.graph.nodes)
@@ -31,9 +34,9 @@ class ValueflowTests(unittest.TestCase):
                 self.assertIn(edge.callee, nodes)
 
     def test_unresolved_calls_stay_counted(self):
-        # M6.2 resolves two more sites through stack spills / IAT loads (17 -> 14),
+        # M6.2 resolves two more sites through stack spills / IAT loads (17 -> 13 in total),
         # the remaining ones take pointers returned by other calls.
-        self.assertEqual(self.graph.indirect_calls, 14)
+        self.assertEqual(self.graph.indirect_calls, 13)
         self.assertEqual(self.graph.interproc_resolved, 2)
 
     def test_direct_and_import_totals_unchanged(self):

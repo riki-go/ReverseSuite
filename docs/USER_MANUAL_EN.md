@@ -8,11 +8,11 @@ diffs, and never executes the target file.
 
 | Family | Extensions | What is analysed |
 | --- | --- | --- |
-| Windows PE | `.exe` `.dll` `.sys` | sections, imports/exports, strings + xref, functions, call graph, diff, report |
-| iOS Mach-O | `.ipa`, Mach-O | IPA unpacking, `__TEXT,__text`, `__cstring`, symbols, ARM64 prologues, `cryptid` |
+| Windows PE | `.exe` `.dll` `.sys` | sections, imports/exports, strings + xref, functions, call graph, diff, report. x86 and x64; ARM64 lists functions and strings only. Packed and .NET files are reported by a diagnostic, their code is not analysed |
+| iOS Mach-O | `.ipa`, Mach-O | IPA unpacking, embedded frameworks, dylibs and app extensions, fat slices, function table (`LC_FUNCTION_STARTS`), `__TEXT,__text`, `__cstring`, symbols, ARM64 prologues, `cryptid` |
 | Android APK | `.apk` | manifest presence, every `classes*.dex`, every `lib/<abi>/*.so` |
 | Dalvik DEX | `.dex` | classes, methods, fields, string table (no bytecode disassembly) |
-| ELF | `.so`, Linux | x86 / x86-64 / ARM / AArch64 sections, dynsym, ARM64 functions |
+| ELF | `.so`, Linux | x86 / x86-64 / ARM / AArch64 sections, dynsym, imports, ARM64, ARM/Thumb and x86 functions (checked against unwind tables) |
 
 Detection is magic-byte based, so a renamed file is still classified correctly.
 
@@ -51,6 +51,7 @@ Reading the output:
 - `status` - `ok` on success
 - `size` - file size in bytes
 - `findings` - total findings
+- `diagnostics: findings.truncated` - a list hit its cap; the JSON says how many were left out
 - `functions` - discovered functions
 - `edges` - resolved call-graph edges (`imports`, `indirect`)
 - `diagnostics` - warnings such as `text_too_large_for_functions` (the `.text` section is

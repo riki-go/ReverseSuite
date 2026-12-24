@@ -74,6 +74,10 @@ class BinaryImage:
     metadata: Dict[str, object] = field(default_factory=dict)
     diagnostics: List[Tuple[str, str]] = field(default_factory=list)
     target_kind: str = ""
+    # Linker-declared function starts (Mach-O LC_FUNCTION_STARTS); empty = not available.
+    function_starts: List[int] = field(default_factory=list)
+    # (start, size or None) from ELF unwind tables; may cover only part of the code.
+    unwind_ranges: List[Tuple[int, Optional[int]]] = field(default_factory=list)
 
     @property
     def kind(self) -> str:
@@ -108,7 +112,9 @@ def build_image(format: str, arch: str, bits: int, sections: List[SectionInfo],
                 symbols: Optional[List[Tuple[int, str]]] = None,
                 metadata: Optional[Dict[str, object]] = None,
                 diagnostics: Optional[List[Tuple[str, str]]] = None,
-                target_kind: str = "") -> BinaryImage:
+                target_kind: str = "",
+                function_starts: Optional[List[int]] = None,
+                unwind_ranges: Optional[List[Tuple[int, Optional[int]]]] = None) -> BinaryImage:
     """Normalise raw sections into the 0x1000-based analysis address space."""
     shift = code_va - BASE_ADDRESS if code else 0
     norm_sections = [
@@ -126,6 +132,10 @@ def build_image(format: str, arch: str, bits: int, sections: List[SectionInfo],
         if code and not (BASE_ADDRESS <= value < BASE_ADDRESS + len(code)):
             continue
         norm_exports.append(value)
+    norm_starts = [addr - shift for addr in function_starts or []
+                   if code and code_va <= addr < code_va + len(code)]
+    norm_unwind = [(addr - shift, size) for addr, size in unwind_ranges or []
+                   if code and code_va <= addr < code_va + len(code)]
     norm_symbols = []
     for addr, name in symbols or []:
         value = addr - shift if code else addr
@@ -138,6 +148,7 @@ def build_image(format: str, arch: str, bits: int, sections: List[SectionInfo],
         sections=norm_sections, exports=norm_exports, imports=list(imports or []),
         symbols=norm_symbols, metadata=dict(metadata or {}),
         diagnostics=list(diagnostics or []), target_kind=target_kind,
+        function_starts=norm_starts, unwind_ranges=norm_unwind,
     )
 
 

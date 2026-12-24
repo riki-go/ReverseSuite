@@ -22,7 +22,10 @@ from .formats import container as container_mod
 from .formats import dex as dex_mod
 
 MAX_MEMBER_ANALYSIS_BYTES = 64 * 1024 * 1024
-MAX_DEX_STRINGS = 5000
+# A dex file can reference at most 65536 methods, so these caps only stop broken files.
+MAX_DEX_ITEMS = 65536
+MAX_DEX_STRINGS = 200000
+MAX_IMAGE_STRINGS = 50000
 MAX_SYMBOL_FINDINGS = 2000
 MAX_MEMBER_FINDINGS = 20000
 
@@ -52,6 +55,12 @@ def analyze_bytes(data: bytes, filename: str = "", min_string_length: int = 4,
     if fmt == FORMAT_DEX:
         return _analyze_dex(data, image)
     return _analyze_image(data, image, min_string_length, do_functions)
+
+
+def _truncated(what: str, shown: int, total: int) -> schema.Diagnostic:
+    """A cap must never look like 'nothing more found'."""
+    return schema.Diagnostic("findings.truncated", "%s list cut to %d of %d" % (what, shown, total),
+                             "warn", {"kind": what, "shown": shown, "total": total})
 
 
 def _sha(data: bytes) -> str:
@@ -123,7 +132,10 @@ def _analyze_image(data: bytes, image: BinaryImage, min_string_length: int,
             level="L0", rule="%s.symbol.parse" % image.format,
             evidence=[schema.Evidence(offset=0, space="file", rule="%s.symbol.parse" % image.format)],
         ))
-    symbols = [(addr, name) for addr, name in image.symbols if addr][:MAX_SYMBOL_FINDINGS]
+    symbols = [(addr, name) for addr, name in image.symbols if addr]
+    if len(symbols) > MAX_SYMBOL_FINDINGS:
+        diags.append(_truncated("symbol", MAX_SYMBOL_FINDINGS, len(symbols)))
+        symbols = symbols[:MAX_SYMBOL_FINDINGS]
     for addr, name in symbols:
         findings.append(schema.Finding(
             kind="symbol", value=name, confidence_permille=900, level="L1",
@@ -136,14 +148,30 @@ def _analyze_image(data: bytes, image: BinaryImage, min_string_length: int,
         diags.append(schema.Diagnostic(code, message, "warn", {}))
 
     extracted = strings_mod.extract_from_image(image, data, min_string_length)
+    if len(extracted) > MAX_IMAGE_STRINGS:
+        diags.append(_truncated("string", MAX_IMAGE_STRINGS, len(extracted)))
     findings.extend(strings_mod.to_findings(
-        extracted[:MAX_MEMBER_FINDINGS], rule_ascii="string.ascii", rule_utf16="string.utf16le",
+        strings_mod.limit_items(extracted, MAX_IMAGE_STRINGS), rule_ascii="string.ascii", rule_utf16="string.utf16le",
         rule_xref="string.ascii"))
 
     if do_functions and image.has_code():
-        funcs = functions_mod.discover(
-            image.code, base=image.code_va, exports=image.exports, entry=image.entry,
-            max_bytes=functions_mod.MAX_FUNCTION_TEXT_BYTES, arch=image.arch)
+        code_arch = "thumb" if meta.get("thumb") else image.arch
+        if image.function_starts:
+            funcs = functions_mod.from_starts(
+                image.function_starts, image.code_va, image.code_va + len(image.code),
+                exports=image.exports, entry=image.entry)
+        else:
+            funcs = functions_mod.discover(
+                image.code, base=image.code_va, exports=image.exports, entry=image.entry,
+                max_bytes=functions_mod.MAX_FUNCTION_TEXT_BYTES, arch=code_arch)
+            if functions_mod.skip_reason(len(image.code)) is not None:
+                diags.append(schema.Diagnostic(
+                    functions_mod.FUNCTION_SKIP_TEXT_TOO_LARGE,
+                    "code sweep skipped; only functions from the unwind table are listed", "info",
+                    {"text_bytes": len(image.code), "cap": functions_mod.MAX_FUNCTION_TEXT_BYTES}))
+            if image.unwind_ranges:
+                funcs = functions_mod.refine(funcs, image.unwind_ranges,
+                                             image.code_va + len(image.code))
         findings.extend(functions_mod.to_findings(funcs, rule=FUNCTION_RULE[image.format]))
         if not funcs:
             diags.append(schema.Diagnostic(
@@ -168,31 +196,35 @@ def _analyze_dex(data: bytes, image: BinaryImage) -> schema.AnalysisResult:
         confidence_permille=1000, level="L0", rule=header_rule,
         evidence=[schema.Evidence(offset=0, space="file", rule=header_rule)],
     ))
-    for name in inventory.classes[:MAX_MEMBER_FINDINGS]:
+    for name in inventory.classes[:MAX_DEX_ITEMS]:
         findings.append(schema.Finding(
             kind="class", value=name, confidence_permille=1000, level="L0",
             rule="dex.class.parse",
             evidence=[schema.Evidence(offset=0, space="file", rule="dex.class.parse")],
         ))
-    for name in inventory.methods[:MAX_MEMBER_FINDINGS]:
+    for name in inventory.methods[:MAX_DEX_ITEMS]:
         findings.append(schema.Finding(
             kind="method", value=name, confidence_permille=950, level="L0",
             rule="dex.method.parse",
             evidence=[schema.Evidence(offset=0, space="file", rule="dex.method.parse")],
         ))
-    for offset, value in inventory.strings:
-        if len(value) < strings_mod.MIN_LENGTH:
-            continue
+    # Strings have their own budget: sharing one with classes and methods left a
+    # method-heavy dex with almost no strings.
+    dex_strings = [item for item in inventory.strings if len(item[1]) >= strings_mod.MIN_LENGTH]
+    for offset, value in dex_strings[:MAX_DEX_STRINGS]:
         findings.append(schema.Finding(
             kind="string", value=value, confidence_permille=1000, level="dex",
             rule="dex.string.table", encoding="mutf8",
             evidence=[schema.Evidence(offset=offset, space="file", rule="dex.string.table")],
         ))
-        if len(findings) >= MAX_MEMBER_FINDINGS:
-            break
     diags = [schema.Diagnostic("dex.bytecode.not_analyzed",
                                "Dalvik bytecode: method inventory and invoke-based call graph; opcodes are not disassembled",
                                "info", {"methods": len(inventory.methods)})]
+    for what, total, cap in (("class", len(inventory.classes), MAX_DEX_ITEMS),
+                             ("method", len(inventory.methods), MAX_DEX_ITEMS),
+                             ("string", len(dex_strings), MAX_DEX_STRINGS)):
+        if total > cap:
+            diags.append(_truncated(what, cap, total))
     graph_summary = dex_call_graph(data)
     if graph_summary is not None:
         stats = graph_summary.as_dict()["stats"]
@@ -352,13 +384,16 @@ def _analyze_container(data: bytes, filename: str, fmt: str, min_string_length: 
         members = []
         if parts.binary:
             members.append(("macho", parts.binary_name, parts.binary))
-        for framework in parts.frameworks:
-            payload = container_mod.member_bytes(data, framework.rstrip("/") + "/" + framework.split("/")[-1].replace(".framework", ""))
-            if payload:
-                members.append(("macho", framework, payload))
+        members += [("macho", name, payload) for name, payload in parts.embedded]
+        for name in parts.skipped:
+            if name in parts.frameworks or name in parts.plugins:
+                diags.append(schema.Diagnostic("package.member.too_large",
+                                               "member skipped: larger than the analysis cap",
+                                               "info", {"member": name}))
+                status = "degraded"
         meta = parts.as_dict()
-        summary = "format=ipa;app=%s;binary=%s;frameworks=%d" % (
-            parts.app_dir, parts.binary_name, len(parts.frameworks))
+        summary = "format=ipa;app=%s;binary=%s;frameworks=%d;plugins=%d" % (
+            parts.app_dir, parts.binary_name, len(parts.frameworks), len(parts.plugins))
         if not parts.binary:
             diags.append(schema.Diagnostic("ipa.binary.missing", "no Mach-O binary under Payload/*.app",
                                            "warn", {}))

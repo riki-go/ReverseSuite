@@ -2,11 +2,14 @@
 from __future__ import annotations
 
 import io
+import plistlib
 import zipfile
 from dataclasses import dataclass, field
 from typing import Dict, List, Optional, Tuple
 
 MAX_MEMBERS = 20000
+MAX_PLIST_BYTES = 1024 * 1024
+BUNDLE_SUFFIXES = (".app", ".appex", ".framework")
 MAX_MEMBER_BYTES = 256 * 1024 * 1024
 MAX_TOTAL_BYTES = 1024 * 1024 * 1024
 
@@ -44,12 +47,15 @@ class IpaParts:
     binary_name: str = ""
     binary: bytes = b""
     frameworks: List[str] = field(default_factory=list)
+    plugins: List[str] = field(default_factory=list)  # .appex and watch apps
+    embedded: List[Tuple[str, bytes]] = field(default_factory=list)  # their binaries
     has_info_plist: bool = False
     skipped: List[str] = field(default_factory=list)
 
     def as_dict(self) -> dict:
         return {"app_dir": self.app_dir, "binary_name": self.binary_name,
                 "binary_bytes": len(self.binary), "frameworks": self.frameworks[:20],
+                "plugins": self.plugins[:20],
                 "has_info_plist": self.has_info_plist, "skipped": self.skipped[:20]}
 
 
@@ -125,54 +131,81 @@ def read_apk(data: bytes) -> ApkParts:
     return parts
 
 
+def _executable(archive: zipfile.ZipFile, files: Dict[str, zipfile.ZipInfo], bundle: str) -> str:
+    """Path of a bundle's binary: CFBundleExecutable, else the bundle's own name. '' if absent."""
+    stem = bundle.rsplit("/", 1)[-1].rsplit(".", 1)[0]
+    names = [stem]
+    info = files.get(bundle + "/Info.plist")
+    if info is not None and info.file_size <= MAX_PLIST_BYTES:
+        try:
+            declared = plistlib.loads(archive.read(info)).get("CFBundleExecutable")
+        except Exception:  # noqa: BLE001 - untrusted plist: fall back to the bundle name
+            declared = None
+        if isinstance(declared, str) and declared:
+            names.insert(0, declared)
+    for name in names:
+        if bundle + "/" + name in files:
+            return bundle + "/" + name
+    lowered = (bundle + "/" + stem).lower()
+    return next((name for name in sorted(files) if name.lower() == lowered), "")
+
+
+def _bundles(name: str) -> List[str]:
+    """Every bundle folder on the path of a member, outermost first."""
+    segments = name.split("/")
+    return ["/".join(segments[:i + 1]) for i in range(1, len(segments) - 1)
+            if segments[i].lower().endswith(BUNDLE_SUFFIXES)]
+
+
 def read_ipa(data: bytes) -> IpaParts:
     parts = IpaParts()
-    entries: List[Tuple[zipfile.ZipInfo, str]] = []
     with _open(data) as archive:
-        for info in archive.infolist():
-            if info.is_dir():
-                continue
-            name = info.filename
-            lower = name.lower()
-            if "payload/" not in lower or ".app/" not in lower:
-                continue
-            if "/frameworks/" in lower:
-                if lower.endswith(".framework/"):
-                    parts.frameworks.append(name)
-                continue
-            if lower.endswith(".app/info.plist"):
-                parts.has_info_plist = True
-                continue
-            entries.append((info, name))
-        if not entries:
+        files: Dict[str, zipfile.ZipInfo] = {}
+        for info in archive.infolist()[:MAX_MEMBERS]:
+            segments = info.filename.split("/")
+            if (not info.is_dir() and len(segments) >= 3 and segments[0].lower() == "payload"
+                    and segments[1].lower().endswith(".app")):
+                files[info.filename] = info
+        if not files:
             return parts
-        # App binary = Payload/<App>.app/<App> (depth 2 under Payload)
-        app_dirs: Dict[str, str] = {}
-        for _info, name in entries:
-            parts_of = name.split("/")
-            if len(parts_of) >= 3 and parts_of[0].lower() == "payload":
-                app_dirs[parts_of[0] + "/" + parts_of[1]] = parts_of[1]
-        chosen = None
-        for info, name in entries:
-            segments = name.split("/")
-            if len(segments) != 3:
+        # App binary = Payload/<App>.app/<CFBundleExecutable>; everything in a nested
+        # bundle (.framework, .appex, watch .app) belongs to that bundle instead.
+        apps = sorted({"/".join(name.split("/")[:2]) for name in files})
+        app = next((item for item in apps if _executable(archive, files, item)), apps[0])
+        parts.has_info_plist = any(name.lower() == app.lower() + "/info.plist" for name in files)
+        own = [name for name in files if _bundles(name) == [app]
+               and not name.lower().endswith((".dylib", "/info.plist"))]
+        main = _executable(archive, files, app)
+        if not main and own:
+            main = max(own, key=lambda name: files[name].file_size)
+        if main:
+            payload = _read(archive, files[main])
+            if payload:
+                parts.binary = payload
+                parts.binary_name = main
+                parts.app_dir = app
+        nested = sorted({bundle for name in files for bundle in _bundles(name)[1:]})
+        found = {name for name in files if name.lower().endswith(".dylib")}
+        for bundle in nested:
+            name = _executable(archive, files, bundle)
+            if name:
+                found.add(name)
+            else:
+                parts.skipped.append(bundle)  # resource-only bundle
+        found.discard(main)
+        total = len(parts.binary)
+        for name in sorted(found):
+            owner = _bundles(name)[-1].lower()
+            is_library = name.lower().endswith(".dylib") or owner.endswith(".framework")
+            (parts.frameworks if is_library else parts.plugins).append(name)
+            info = files[name]
+            if info.file_size > MAX_MEMBER_BYTES or total + info.file_size > MAX_TOTAL_BYTES:
+                parts.skipped.append(name)
                 continue
-            bundle = segments[1]
-            stem = bundle[:-4] if bundle.lower().endswith(".app") else bundle
-            if segments[2].lower() == stem.lower():
-                chosen = (info, name)
-                break
-        if chosen is None:
-            # Fall back to the biggest non-nested file: usually the main binary.
-            chosen = max(entries, key=lambda item: item[0].file_size)
-        info, name = chosen
-        payload = _read(archive, info)
-        if payload:
-            parts.binary = payload
-            parts.binary_name = name
-            parts.app_dir = "/".join(name.split("/")[:2])
-        if not app_dirs:
-            parts.skipped.append("no_payload_app")
+            payload = _read(archive, info)
+            if payload:
+                total += len(payload)
+                parts.embedded.append((name, payload))
     return parts
 
 

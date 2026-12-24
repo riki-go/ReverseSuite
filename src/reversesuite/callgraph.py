@@ -13,7 +13,7 @@ from typing import Dict, Iterable, List, Optional, Sequence, Tuple
 
 import capstone
 
-from . import callgraph_interproc, disasm, functions, loader, schema, valueflow
+from . import callgraph_interproc, disasm, functions, loader, pe_code, schema, valueflow
 
 RULE_EDGE = "pe.callgraph.edge"
 RULE_VTABLE = "pe.callgraph.vtable"
@@ -92,22 +92,28 @@ class CallGraph:
         }
 
 
-def _mem_target(insn: capstone.CsInsn, op) -> Optional[int]:
-    """Resolve a memory operand that holds an absolute address."""
+def _mem_target(insn: capstone.CsInsn, op, delta: int = 0) -> Optional[int]:
+    """Resolve a memory operand that holds an absolute address.
+
+    Absolute operands are image VAs; delta maps them into the normalised space.
+    """
     if op.type != capstone.x86.X86_OP_MEM:
         return None
     if op.mem.base == capstone.x86.X86_REG_RIP:
         return insn.address + insn.size + op.mem.disp
     if op.mem.base == 0 and op.mem.index == 0:
-        return op.mem.disp & 0xFFFFFFFFFFFFFFFF
+        if op.mem.segment in (capstone.x86.X86_REG_FS, capstone.x86.X86_REG_GS):
+            return None  # thread block, not the image
+        mask = 0xFFFFFFFF if insn.addr_size == 4 else 0xFFFFFFFFFFFFFFFF
+        return (op.mem.disp & mask) - delta
     return None
 
 
 def _thunks(text: bytes, funcs: Sequence[functions.Function], base: int,
-            iat: Dict[int, str]) -> Dict[int, Tuple[str, Optional[int], Optional[str]]]:
+            iat: Dict[int, str], arch: str = "x64",
+            delta: int = 0) -> Dict[int, Tuple[str, Optional[int], Optional[str]]]:
     """start -> ("import", None, name) or ("thunk", target, None) for one-jmp bodies."""
-    engine = capstone.Cs(capstone.CS_ARCH_X86, capstone.CS_MODE_64)
-    engine.detail = True
+    engine = disasm.make_engine(arch, detail=True)
     out: Dict[int, Tuple[str, Optional[int], Optional[str]]] = {}
     for fn in funcs:
         if fn.size > functions.THUNK_MAX_BYTES:
@@ -123,7 +129,7 @@ def _thunks(text: bytes, funcs: Sequence[functions.Function], base: int,
             if target != fn.start:
                 out[fn.start] = ("thunk", target, None)
             continue
-        slot = _mem_target(insn, insn.operands[0]) if insn.operands else None
+        slot = _mem_target(insn, insn.operands[0], delta) if insn.operands else None
         if slot is not None and slot in iat:
             out[fn.start] = ("import", None, iat[slot])
     return out
@@ -136,22 +142,37 @@ PROVENANCE_REGS = {capstone.x86.X86_REG_RAX: "rax", capstone.x86.X86_REG_RBX: "r
                    capstone.x86.X86_REG_R10: "r10", capstone.x86.X86_REG_R11: "r11"}
 
 
-def _register_name(operand) -> Optional[str]:
+PROVENANCE_REGS32 = {capstone.x86.X86_REG_EAX: "eax", capstone.x86.X86_REG_EBX: "ebx",
+                     capstone.x86.X86_REG_ECX: "ecx", capstone.x86.X86_REG_EDX: "edx",
+                     capstone.x86.X86_REG_ESI: "esi", capstone.x86.X86_REG_EDI: "edi"}
+
+
+def _register_name(operand, registers=PROVENANCE_REGS) -> Optional[str]:
     if operand.type != capstone.x86.X86_OP_REG:
         return None
-    return PROVENANCE_REGS.get(operand.reg)
+    return registers.get(operand.reg)
 
 
 def build(data: bytes, funcs: Optional[Sequence[functions.Function]] = None,
           base: int = disasm.BASE_ADDRESS,
           max_bytes: Optional[int] = MAX_GRAPH_TEXT_BYTES,
           use_valueflow: bool = False) -> CallGraph:
+    if loader.code_section(data) is None:
+        return CallGraph(skipped="pe.code.missing")
     text = loader.text_bytes(data)
     if functions.skip_reason(len(text), max_bytes):
         return CallGraph(skipped=functions.FUNCTION_SKIP_TEXT_TOO_LARGE)
     if funcs is None:
-        funcs = functions.discover(text, exports=loader.export_addresses(data),
-                                   entry=functions.entry_point(data), base=base)
+        found = pe_code.survey(data, max_bytes)
+        if not found.native:
+            return CallGraph(skipped=found.diagnostics[-1].code)
+        funcs = found.functions
+    arch = loader.arch(data)
+    if arch not in ("x86", "x64"):
+        return CallGraph(skipped="pe.graph.unsupported_arch")
+    delta = loader.va_delta(data)
+    registers = PROVENANCE_REGS32 if arch == "x86" else PROVENANCE_REGS
+    use_valueflow = use_valueflow and arch == "x64"  # that pass models 64-bit code only
     funcs = sorted(funcs, key=lambda f: f.start)
     nodes = tuple(f.start for f in funcs)
     node_set = set(nodes)
@@ -166,7 +187,7 @@ def build(data: bytes, funcs: Optional[Sequence[functions.Function]] = None,
     for entry in loader.imports(data):
         label = entry.module + "!" + entry.name
         iat.setdefault(entry.iat_address, label)
-    thunks = _thunks(text, funcs, base, iat)
+    thunks = _thunks(text, funcs, base, iat, arch, delta)
     limit = base + len(text)
 
     def caller_of(addr: int) -> Optional[int]:
@@ -174,8 +195,7 @@ def build(data: bytes, funcs: Optional[Sequence[functions.Function]] = None,
         idx = bisect.bisect_right(starts, addr) - 1
         return starts[idx] if idx >= 0 else None
 
-    engine = capstone.Cs(capstone.CS_ARCH_X86, capstone.CS_MODE_64)
-    engine.detail = True
+    engine = disasm.make_engine(arch, detail=True)
     edges: List[CallEdge] = []
     indirect = 0
     imports_hit = 0
@@ -190,15 +210,15 @@ def build(data: bytes, funcs: Optional[Sequence[functions.Function]] = None,
         step += 1
         # Track simple register provenance inside a short straight-line window.
         if insn.mnemonic in ("lea", "mov") and len(insn.operands) == 2:
-            dst = _register_name(insn.operands[0])
+            dst = _register_name(insn.operands[0], registers)
             if dst:
                 value = None
                 if insn.mnemonic == "lea":
-                    value = _mem_target(insn, insn.operands[1])
+                    value = _mem_target(insn, insn.operands[1], delta)
                     if value is not None:
                         value = ("func", value, None)
                 else:
-                    slot = _mem_target(insn, insn.operands[1])
+                    slot = _mem_target(insn, insn.operands[1], delta)
                     if slot is not None and slot in iat:
                         value = ("import", None, iat[slot])
                 if value is None:
@@ -206,7 +226,7 @@ def build(data: bytes, funcs: Optional[Sequence[functions.Function]] = None,
                 else:
                     provenance[dst] = (value, step, insn.address)
         elif insn.mnemonic in ("xor", "add", "sub", "and", "or", "pop", "movzx", "movsx") and insn.operands:
-            dst = _register_name(insn.operands[0])
+            dst = _register_name(insn.operands[0], registers)
             if dst:
                 provenance.pop(dst, None)
         if insn.mnemonic not in ("call", "jmp") or not insn.operands:
@@ -218,10 +238,10 @@ def build(data: bytes, funcs: Optional[Sequence[functions.Function]] = None,
         if op.type == capstone.x86.X86_OP_IMM:
             target: Optional[int] = op.imm
         else:
-            target = _mem_target(insn, op)
+            target = _mem_target(insn, op, delta)
         if insn.mnemonic == "call":
             if target is None:
-                reg = _register_name(op)
+                reg = _register_name(op, registers)
                 entry = provenance.get(reg) if reg else None
                 if entry is not None and (step - entry[1]) <= PROVENANCE_WINDOW:
                     kind, final, label = entry[0]
@@ -255,6 +275,9 @@ def build(data: bytes, funcs: Optional[Sequence[functions.Function]] = None,
             elif base <= target < limit:
                 edges.append(CallEdge(caller, target, insn.address, KIND_DIRECT))
                 unresolved += 1
+            elif op.type != capstone.x86.X86_OP_IMM:
+                indirect += 1  # pointer variable (callback, control-flow-guard dispatch)
+                unresolved_sites.append(insn.address)
             else:
                 edges.append(CallEdge(caller, None, insn.address, KIND_IMPORT, "external@0x%x" % target))
                 unresolved += 1

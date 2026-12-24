@@ -6,11 +6,11 @@ ReverseSuite คือเครื่องมือวิเคราะห์�
 
 | ตระกูลไฟล์ | นามสกุล | สิ่งที่วิเคราะห์ได้ |
 | --- | --- | --- |
-| Windows PE | `.exe` `.dll` `.sys` | section, import/export, strings + xref, ฟังก์ชัน, call graph, diff, report |
-| iOS Mach-O | `.ipa` หรือไฟล์ Mach-O | แตก ipa อัตโนมัติ, `__TEXT,__text`, `__cstring`, symbol, ARM64 prologue, ตรวจ `cryptid` (FairPlay) |
+| Windows PE | `.exe` `.dll` `.sys` | section, import/export, strings + xref, ฟังก์ชัน, call graph, diff, report ใช้ได้กับ x86 และ x64 ส่วน ARM64 ได้เฉพาะฟังก์ชันกับ strings; ไฟล์ที่ถูกบีบอัดและ .NET จะมี diagnostic แจ้ง และไม่วิเคราะห์โค้ด |
+| iOS Mach-O | `.ipa` หรือไฟล์ Mach-O | แตก ipa อัตโนมัติ, framework, dylib และส่วนขยาย (`.appex`) ที่ฝังมา, ไฟล์ fat, ตารางฟังก์ชัน `LC_FUNCTION_STARTS`, `__TEXT,__text`, `__cstring`, symbol, ARM64 prologue, ตรวจ `cryptid` (FairPlay) |
 | Android APK | `.apk` | ตรวจ manifest, ทุก `classes*.dex`, ทุก `lib/<abi>/*.so` |
 | Dalvik DEX | `.dex` | classes, methods, fields, ตาราง string (ยังไม่ disassemble bytecode) |
-| ELF | `.so`, ไฟล์ Linux | x86 / x86-64 / ARM / AArch64: section, dynsym, ฟังก์ชัน ARM64 |
+| ELF | `.so`, ไฟล์ Linux | x86 / x86-64 / ARM / AArch64: section, dynsym, import, ฟังก์ชัน ARM64, ARM/Thumb และ x86 (ยืนยันด้วยตาราง unwind) |
 
 > การตรวจจับประเภทไฟล์ดูจาก magic bytes จริง ไม่ได้ดูแค่นามสกุล — เปลี่ยนนามสกุลก็ยังวิเคราะห์ถูก
 
@@ -52,6 +52,7 @@ ReverseSuite คือเครื่องมือวิเคราะห์�
 - `status` — สถานะ (`ok` = สำเร็จ)
 - `size` — ขนาดไฟล์ (ไบต์)
 - `findings` — จำนวนข้อมูลที่ตรวจพบทั้งหมด
+- `diagnostics: findings.truncated` — รายการยาวเกินเพดานจึงถูกตัด ดูจำนวนที่หายได้ใน JSON
 - `functions` — จำนวนฟังก์ชันที่ตรวจพบ
 - `edges` — จำนวนเส้นเชื่อมการเรียกใช้ (แยก `imports` และ `indirect`)
 - `diagnostics` — ข้อผิดพลาด/คำเตือน (ถ้ามี)

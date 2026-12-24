@@ -45,7 +45,7 @@ class ImageView:
         self.data = data
         self.base = base
         sections = loader.sections(data)
-        text_rva = next((s.virtual_address for s in sections if s.name == ".text"), 0)
+        text_rva = loader.code_rva(data)
         self.text_rva = text_rva
         self.image_base = _image_base(data)
         self.size = len(data)
@@ -269,7 +269,7 @@ def analyze_function(insns: Sequence[capstone.CsInsn], view: "ImageView", base: 
                             if base_name:
                                 values = out.get("reg:" + base_name, ())
                                 if len(values) == 1 and src.mem.index == 0:
-                                    base_addr = values[0].value
+                                    base_addr = values[0].value + src.mem.disp
                                     pointer = load_pointer(base_addr)
                                     if pointer is not None:
                                         new_value = Val(pointer, insn.address)

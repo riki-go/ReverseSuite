@@ -9,10 +9,10 @@ description: Static multi-format analysis with ReverseSuite - Windows PE, iOS Ma
 
 สแตติกวิเคราะห์ไบแนรี (ไม่รันไฟล์เป้าหมาย) รองรับ 4 ตระกูลไฟล์:
 
-- **Windows PE** - `.exe` / `.dll` / `.sys` (x86/x64/ARM64): import, export, section, strings + xref, function discovery, call graph, diff, report
-- **iOS Mach-O** - `.ipa` (แตก ZIP อัตโนมัติ) หรือ Mach-O เดี่ยว: arm64 prologue discovery, `bl` call targets, `__cstring` strings, FairPlay `cryptid` detection
+- **Windows PE** - `.exe` / `.dll` / `.sys` (x86/x64/ARM64): import (รวม delay import), export, section, strings + xref, function discovery (ใช้ `.pdata`, ตาราง Control Flow Guard และ relocation ช่วย), call graph, diff, report; ARM64 ได้เฉพาะรายชื่อฟังก์ชันกับ strings ไม่มี call graph/xref
+- **iOS Mach-O** - `.ipa` (แตก ZIP อัตโนมัติ) หรือ Mach-O เดี่ยว: วิเคราะห์ทั้งไฟล์หลักและ `Frameworks/*.framework` / `*.dylib` / `PlugIns/*.appex` / watch app, thin/fat, ฟังก์ชันจาก `LC_FUNCTION_STARTS` (ถ้าไม่มีใช้ arm64 prologue + `bl` call targets), `__cstring` strings, FairPlay `cryptid` detection
 - **Android** - `.apk` (แตก ZIP): ถอด binary `AndroidManifest.xml` (package, version, min/target SDK, permissions, components + exported, debuggable/allowBackup) + `classes*.dex` inventory + method-level call graph (invoke edges, framework hidden) + `lib/<abi>/*.so` ผ่าน ELF loader
-- **Android/Linux ELF** - `.so` (arm64, x86_64, x86, arm): sections, dynsym, ARM64/UDF prologues
+- **Android/Linux ELF** - `.so` (arm64, x86_64, x86, arm): sections, dynsym, imports, ฟังก์ชัน ARM64, ARM/Thumb และ x86 โดยใช้ตาราง unwind (`.eh_frame_hdr`, `.ARM.exidx`) ช่วยยืนยัน
 
 ## When to use
 
@@ -63,6 +63,7 @@ DEX call graph ใน JSON (`analyze ... --json`):
 ```
 
 เรียกจาก API: `POST /analyze`, `/diff`, `/report` พร้อม header `Authorization: Bearer <token>`; รับ `path`, URL หรือ `upload_id` (`POST /upload`)
+- ผลของไฟล์ที่ไม่ใช่ PE มี `counts` (จำนวน finding ต่อ kind ก่อนตัดด้วย `findings_limit`)
 - `{"dex_all_methods": true}` เก็บ `java.*`/`android.*` ในกราฟ DEX
 - `api.serve(upload_parent=...)` ย้ายโฟลเดอร์ upload/download ไปที่อื่น (จำเป็นเมื่อ antivirus บล็อกการอ่าน PE ใน `%TEMP%`)
 - URL input: โฟลเดอร์ temp ถูกลบใน `finally` ทุกครั้ง (แก้ใน 0.6.0)
@@ -86,7 +87,7 @@ UI รับไฟล์ `.apk`/`.ipa`/`.so`/`.dex` เพิ่มจาก `.e
 
 ```powershell
 & $py -m unittest discover -s tests -t tests
-# expected: OK (205 tests, 2 skipped เมื่อไม่มี objdump/gcc ที่ pin ไว้)
+# expected: OK (247 tests, 2 skipped เมื่อไม่มี objdump/gcc ที่ pin ไว้)
 & $py tests\e2e_ui.py    # opt-in: needs playwright + chromium
 & $py skills\validate_skills.py
 # expected: ผ่านทุก skill (name/description/หัวข้อครบ)
@@ -100,6 +101,11 @@ UI รับไฟล์ `.apk`/`.ipa`/`.so`/`.dex` เพิ่มจาก `.e
 - เพดาน 32 MB ของ `.text` สำหรับ function discovery/xref (ไฟล์ใหญ่ขึ้นไปจะได้ diagnostic)
 - Dalvik bytecode: อ่าน classes/methods/strings + สร้าง call graph จาก `invoke-*`; opcode อื่นไม่ถูก disassemble และ dynamic dispatch ยังชี้ที่ declared method
 - FairPlay-encrypted iOS binaries (`cryptid != 0`) ให้ผลเป็น ciphertext; ต้องถอดรหัสก่อน
+- รายการที่ถูกตัดตามเพดานจะมี diagnostic `findings.truncated` (`kind`, `shown`, `total`): class/method 65,536 และ string 200,000 ต่อ dex, string 50,000 ต่อไฟล์ Mach-O/ELF (เก็บ section ที่เป็นข้อความจริง เช่น `__cstring`, `.rodata` ก่อน), symbol 2,000
+- diagnostic ของ PE ที่ต้องอ่านก่อนสรุปผล: `pe.packed` (ถูกบีบอัด ต้องแตกก่อน, status degraded, exit 2), `pe.dotnet.il` (.NET ไม่ได้วิเคราะห์ IL), `pe.code.missing` (ไม่มีโค้ด), `pe.code.partial` (มี section โค้ดอื่นที่ไม่ได้วิเคราะห์), `pe.graph.unsupported_arch`, `pe.valueflow.unsupported_arch` (`--valueflow` ใช้ได้เฉพาะ x64)
+- `analyze --json` ของ APK ใหญ่อาจเกิน 100 MB: เขียนลงไฟล์แล้วค้น หรือใช้ `--no-members` ถ้าต้องการแค่ manifest
+- string ที่อยู่ก่อน `.text` (ปกติของ `.so`) อ้างตำแหน่งเป็น file offset (`space: "file"`) แทน `va`
+- `.so` แบบ ARM 32 บิตใช้โหมดเดียวต่อไฟล์ (Thumb หรือ ARM ตามเสียงข้างมาก) ไฟล์ที่ผสมสองโหมดอาจได้ฟังก์ชันไม่ครบ
 - URL: จำกัด 256 MB, timeout 30 s, บล็อก private/link-local (ยกเว้น loopback)
 - rate limit 60 req/min ต่อ client
 - runtime ไม่พึ่ง lief/androguard (stdlib only) เพื่อคุมขนาดตัวติดตั้ง; lief ใช้เฉพาะตอนสร้าง fixture/ตรวจสอบ

@@ -2,7 +2,7 @@
 import unittest
 from pathlib import Path
 
-from reversesuite import callgraph, functions, loader, rules, schema
+from reversesuite import callgraph, functions, loader, rules, schema, pe_code
 
 
 def frozen(name):
@@ -20,7 +20,9 @@ class CallGraphTests(unittest.TestCase):
 
     def test_nodes_match_discovery(self):
         found = functions.discover(loader.text_bytes(self.data), entry=functions.entry_point(self.data))
-        self.assertEqual(self.graph.nodes, tuple(sorted(f.start for f in found)))
+        self.assertLessEqual({f.start for f in found}, set(self.graph.nodes))
+        survey = pe_code.survey(self.data)
+        self.assertEqual(self.graph.nodes, tuple(f.start for f in survey.functions))
 
     def test_direct_edges_and_sites(self):
         direct = [e for e in self.graph.edges if e.kind == callgraph.KIND_DIRECT]

@@ -10,6 +10,8 @@ Security rules enforced here:
 """
 from __future__ import annotations
 
+from dataclasses import replace
+
 import atexit
 import json
 import os
@@ -28,7 +30,7 @@ from typing import Optional, Tuple
 from urllib.parse import urlsplit
 import urllib.parse
 
-from . import analysis, callgraph, diff as diff_mod, formats, functions, loader, report as report_mod, rules, schema, strings
+from . import analysis, callgraph, diff as diff_mod, formats, functions, loader, pe_code, report as report_mod, rules, schema, strings
 
 MAX_BODY = 64 * 1024
 MAX_UPLOAD = 256 * 1024 * 1024
@@ -99,6 +101,10 @@ def analyze_bytes(data: bytes, workers: int = 1, valueflow: bool = False,
             doc["dex_graph"] = graph.as_dict()
             if graph_limit:
                 doc["dex_graph"] = analysis.trim_graph(doc["dex_graph"], int(graph_limit))
+        counts: dict = {}
+        for item in doc.get("findings", []):
+            counts[item["kind"]] = counts.get(item["kind"], 0) + 1
+        doc["counts"] = counts  # totals per kind, taken before findings_limit cuts the list
         if findings_limit and len(doc.get("findings", [])) > findings_limit:
             doc["findings_total"] = len(doc["findings"])
             doc["findings"] = doc["findings"][:findings_limit]
@@ -106,27 +112,23 @@ def analyze_bytes(data: bytes, workers: int = 1, valueflow: bool = False,
     result = loader.parse(data)
     if result.status == "failed":
         return result.canonical()
-    text = loader.text_bytes(data)
-    found = []
-    if functions.skip_reason(len(text)) is None:
-        found = functions.discover(text, exports=loader.export_addresses(data),
-                                   entry=functions.entry_point(data))
-    else:
-        result.diagnostics.append(schema.Diagnostic(functions.FUNCTION_SKIP_TEXT_TOO_LARGE,
-                                                    "function discovery skipped", "info",
-                                                    {"text_bytes": len(text)}))
+    code = pe_code.survey(data)
+    text, found = code.text, code.functions
+    result.diagnostics.extend(code.diagnostics + pe_code.graph_diagnostics(code, bool(valueflow)))
+    if code.degraded:
+        result.status = "degraded"
     items = strings.extract(data)
     reason = strings.xref_skip_reason(len(text))
     if reason is None:
-        refs = strings.find_xrefs(text, items, workers=workers)
-        items = [strings.ExtractedString(s.address, s.value, s.encoding, s.section,
-                                         s.length, refs.get(s.address, ())) for s in items]
+        refs = (strings.find_xrefs(text, items, workers=workers, arch=code.arch,
+                                   delta=loader.va_delta(data)) if code.graph_supported else {})
+        items = [replace(s, xrefs=refs.get(s.address, ())) for s in items]
     else:
         result.diagnostics.append(schema.Diagnostic(strings.XREF_SKIP_TEXT_TOO_LARGE,
                                                     "xref pass skipped", "info",
                                                     {"text_bytes": len(text)}))
     graph = (callgraph.build(data, funcs=found, use_valueflow=bool(valueflow))
-             if found else callgraph.CallGraph())
+             if found and code.graph_supported else callgraph.CallGraph())
     result.findings.extend(schema.enforce_rules(
         functions.to_findings(found) + strings.to_findings(items) + callgraph.to_findings(graph)))
     doc = result.canonical()
@@ -418,8 +420,9 @@ th{background:#f7f7f7}.muted{color:#666}
       lines.push("status: " + doc.status + "   size: " + doc.target.size + " bytes");
       lines.push("findings: " + doc.findings.length +
         (doc.findings_total ? " (showing first " + doc.findings.length + " of " + doc.findings_total + ")" : ""));
-      lines.push("functions: " + doc.graph.nodes.length);
-      lines.push("edges: " + doc.graph.edges.length + " (imports " + (doc.graph.import_calls || 0) + ", indirect " + (doc.graph.indirect_calls || 0) + ")");
+      lines.push("functions: " + (doc.counts ? (doc.counts["function"] || 0) : doc.graph.nodes.length));
+      if (doc.counts) lines.push("strings: " + (doc.counts["string"] || 0));
+      else lines.push("edges: " + doc.graph.edges.length + " (imports " + (doc.graph.import_calls || 0) + ", indirect " + (doc.graph.indirect_calls || 0) + ")");
       if (doc.dex_graph) {
         lines.push("dex graph: " + doc.dex_graph.stats.methods + " nodes / " + doc.dex_graph.stats.edges +
           " edges (" + doc.dex_graph.stats.hidden_framework + " framework calls hidden)");
