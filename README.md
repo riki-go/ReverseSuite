@@ -129,14 +129,20 @@ Expected: seven `PASS` lines and `all ui checks passed`.
 
 ```
 src/reversesuite/
-  formats/      pe.py  macho.py  elf.py  dex.py  dexgraph.py  axml.py  container.py
+  formats/      pe.py  macho.py  elf.py  dex.py  dexgraph.py  axml.py  arsc.py  container.py
   loader.py     format detection + section/segment model
+  identity.py   signer certificates, version data, Info.plist, entitlements (read, not verified)
+  checks.py     security settings to review (manifest, Info.plist, memory protection)
+  libraries.py  known libraries and SDKs, their evidence and versions
+  refs.py       where Android and ARM64 code uses strings and APIs
+  search.py     `search`: strings and names in any supported file
   pe_code.py    PE code discovery: start tables, packed/.NET/no-code detection
   disasm.py     Capstone wrapper (x86 / x86-64 / ARM64)
   functions.py  prologue heuristics + symbol/export seeding
   strings.py    ASCII/UTF-16 extraction with xrefs
   callgraph.py  direct / tail / thunk edges, optional value-flow
   diff.py       A/B comparison with similarity matching
+  appdiff.py    two versions of an Android/iOS app: what was added, removed or changed
   api.py        local HTTP API + graph UI
 src-tauri/      desktop wrapper (Rust) + MSI packaging
 skills/         validated skill registry (reversesuite, winremote)

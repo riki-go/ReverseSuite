@@ -45,9 +45,24 @@ $env:PYTHONPATH = "projects\reversesuite\src"
 & $py -m reversesuite.cli analyze classes.dex --all-methods   # เก็บ java.*/android.* ด้วย
 & $py -m reversesuite.cli analyze lib/arm64-v8a/libnative.so
 
+# ค้นหาในไฟล์ทุกชนิด (เร็วกว่าและไม่ต้องเปิด JSON ใหญ่) - ใช้ตัวนี้ก่อนเมื่อรู้ว่าหาอะไร
+& $py -m reversesuite.cli search app.apk "api.example.com"
+& $py -m reversesuite.cli search app.apk --urls                          # ดึง URL ทั้งหมด, ใส่คำค้นเพิ่มเพื่อกรองได้
+& $py -m reversesuite.cli search app.exe CreateFile --kind import        # PE: บอกฟังก์ชันที่เรียกใช้
+& $py -m reversesuite.cli search app.ipa "AIza[0-9A-Za-z_-]{35}" --regex --limit 0 --json
+
+& $py -m reversesuite.cli search app.apk Cipher.getInstance --kind method_ref   # Android: เมธอดไหนเรียก API นี้
+& $py -m reversesuite.cli search app.ipa --kind signer --kind info --kind entitlement  # ผู้ลงนาม, Info.plist, สิทธิ์ (ไม่ต้องใส่คำค้น)
+& $py -m reversesuite.cli search app.apk --kind library --limit 0   # ไลบรารี/SDK (โฆษณา ติดตาม แครช ฯลฯ) พร้อมหลักฐานและเวอร์ชัน
+& $py -m reversesuite.cli search app.apk --kind check --limit 0     # การตั้งค่าความปลอดภัยที่ควรดู (debuggable, http, exported, ASLR ฯลฯ)
+
 # diff + report (PE)
 & $py -m reversesuite.cli diff fixtures\frozen\b.exe fixtures\frozen\a.exe --ignore-thunks
 & $py -m reversesuite.cli report b.exe a.exe --format html --out out.html
+
+# เทียบสองเวอร์ชันของแอป Android/iOS (หรือ .dex/.so/Mach-O): ผู้ลงนาม สิทธิ์ URL คลาส ไฟล์ ฯลฯ
+& $py -m reversesuite.cli diff old.apk new.apk
+& $py -m reversesuite.cli report old.ipa new.ipa --format html --out app.html
 
 # local API/UI: stderr พิมพ์ "PORT=<n> TOKEN=<token>" บรรทัดแรก
 & $py -m reversesuite.cli serve --port 0
@@ -62,7 +77,11 @@ DEX call graph ใน JSON (`analyze ... --json`):
                          "hidden_framework": 1, "decode_errors": 0}}}
 ```
 
-เรียกจาก API: `POST /analyze`, `/diff`, `/report` พร้อม header `Authorization: Bearer <token>`; รับ `path`, URL หรือ `upload_id` (`POST /upload`)
+เรียกจาก API: `POST /analyze`, `/search`, `/diff`, `/report` พร้อม header `Authorization: Bearer <token>`; รับ `path`, URL หรือ `upload_id` (`POST /upload`)
+- `diff` ของแอปมือถือเทียบรายการ ไม่ใช่กราฟ: JSON มี `mode: "inventory"`, `groups[].added/removed/changed/counts` (CLI ครบ, API ตัดรายการละ 500 แต่ `counts` นับครบ); ไม่บอกว่าโค้ดในเมธอดชื่อเดิมเปลี่ยนไหม และชื่อที่ถูก obfuscate ใหม่จะขึ้นเป็นเพิ่ม+ลบ
+- `--kind library`: หลักฐานอยู่ใน `detail`; เจอ = มีโค้ดในไฟล์ ไม่ใช่แอปใช้จริง; โค้ดที่ถูก obfuscate (diagnostic `libraries.renamed`) และ Swift ที่ link แบบ static อาจไม่เจอ
+- `--kind check`: อ่านเฉพาะการตั้งค่าที่ประกาศไว้ ไม่ใช่หลักฐานว่ามีช่องโหว่ และไม่มีรายการไม่ได้แปลว่าปลอดภัย; ไม่ค้นหาคีย์หรือรหัสผ่าน
+- `POST /search`: `{"path"|"upload_id", "query", "kinds": [], "urls": false, "limit": 200}` (ไม่รองรับ regex; limit สูงสุด 2000, `total`/`distinct` นับครบ)
 - ผลของไฟล์ที่ไม่ใช่ PE มี `counts` (จำนวน finding ต่อ kind ก่อนตัดด้วย `findings_limit`)
 - `{"dex_all_methods": true}` เก็บ `java.*`/`android.*` ในกราฟ DEX
 - `api.serve(upload_parent=...)` ย้ายโฟลเดอร์ upload/download ไปที่อื่น (จำเป็นเมื่อ antivirus บล็อกการอ่าน PE ใน `%TEMP%`)
@@ -87,7 +106,7 @@ UI รับไฟล์ `.apk`/`.ipa`/`.so`/`.dex` เพิ่มจาก `.e
 
 ```powershell
 & $py -m unittest discover -s tests -t tests
-# expected: OK (247 tests, 2 skipped เมื่อไม่มี objdump/gcc ที่ pin ไว้)
+# expected: OK (329 tests, 2 skipped เมื่อไม่มี objdump/gcc ที่ pin ไว้)
 & $py tests\e2e_ui.py    # opt-in: needs playwright + chromium
 & $py skills\validate_skills.py
 # expected: ผ่านทุก skill (name/description/หัวข้อครบ)
@@ -97,11 +116,14 @@ UI รับไฟล์ `.apk`/`.ipa`/`.so`/`.dex` เพิ่มจาก `.e
 
 ## Limits
 
+- ลายเซ็น (`signer`) อ่านจากไฟล์เท่านั้น **ไม่ได้ตรวจความถูกต้อง**; ไม่มี signer ไม่ได้แปลว่าไม่ได้เซ็น (ไฟล์ Windows จำนวนมากเซ็นผ่าน catalog); `identity.unreadable` = ข้อมูลส่วนนั้นเสียหาย
+- ไม่ได้ค้นเนื้อหาไฟล์ใน `assets/` ของ APK และไฟล์ข้อมูลใน IPA (ค้นได้แค่ชื่อไฟล์)
 - static only: ไม่รัน target; indirect call ที่ต้องใช้ dataflow ลึกยังไม่ resolve (M6.2/M6.3 deferred)
 - เพดาน 32 MB ของ `.text` สำหรับ function discovery/xref (ไฟล์ใหญ่ขึ้นไปจะได้ diagnostic)
 - Dalvik bytecode: อ่าน classes/methods/strings + สร้าง call graph จาก `invoke-*`; opcode อื่นไม่ถูก disassemble และ dynamic dispatch ยังชี้ที่ declared method
 - FairPlay-encrypted iOS binaries (`cryptid != 0`) ให้ผลเป็น ciphertext; ต้องถอดรหัสก่อน
 - รายการที่ถูกตัดตามเพดานจะมี diagnostic `findings.truncated` (`kind`, `shown`, `total`): class/method 65,536 และ string 200,000 ต่อ dex, string 50,000 ต่อไฟล์ Mach-O/ELF (เก็บ section ที่เป็นข้อความจริง เช่น `__cstring`, `.rodata` ก่อน), symbol 2,000
+- `search`: ไม่สนตัวพิมพ์ใหญ่เล็ก (`--case-sensitive` ถ้าต้องการ), แสดง 100 รายการแรก (`--limit 0` = ทั้งหมด) แต่ยอดรวมนับครบเสมอ; `--kind` ใส่ซ้ำได้: string, import, export, symbol, class, method, method_ref (API ที่โค้ด dex เรียก), field, permission, component, package, resource (ข้อความใน `resources.arsc` และ XML ของ APK เป็น `ชื่อ=ข้อความ`), signer, info, entitlement, section, file. จุดที่ใช้งาน: `sites`/`functions` มีใน PE x86/x64 และ ARM64 (iOS, `.so`), `users` คือชื่อเมธอดใน dex (สูงสุด 100 ชื่อ, `user_count` นับครบ). ช่องว่าง = ไม่พบการใช้โดยตรง ไม่ใช่ "ไม่ถูกใช้" (ไม่ตามตารางข้อมูล, reflection, GOT ของ `.so`). ไม่พบ = exit 0 และ `matches 0`; อ่าน diagnostic ก่อนสรุปว่าไม่มี
 - diagnostic ของ PE ที่ต้องอ่านก่อนสรุปผล: `pe.packed` (ถูกบีบอัด ต้องแตกก่อน, status degraded, exit 2), `pe.dotnet.il` (.NET ไม่ได้วิเคราะห์ IL), `pe.code.missing` (ไม่มีโค้ด), `pe.code.partial` (มี section โค้ดอื่นที่ไม่ได้วิเคราะห์), `pe.graph.unsupported_arch`, `pe.valueflow.unsupported_arch` (`--valueflow` ใช้ได้เฉพาะ x64)
 - `analyze --json` ของ APK ใหญ่อาจเกิน 100 MB: เขียนลงไฟล์แล้วค้น หรือใช้ `--no-members` ถ้าต้องการแค่ manifest
 - string ที่อยู่ก่อน `.text` (ปกติของ `.so`) อ้างตำแหน่งเป็น file offset (`space: "file"`) แทน `va`

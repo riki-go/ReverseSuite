@@ -8,13 +8,16 @@ import sys
 
 import json
 import os
+import re
 
 import hashlib
 import shutil
 
+from . import appdiff as appdiff_mod
 from . import functions as functions_mod
 from . import callgraph as callgraph_mod
 from . import pe_code
+from . import search as search_mod
 from . import diff as diff_mod
 from . import api as api_mod
 from . import report as report_mod
@@ -22,6 +25,140 @@ from . import strings as strings_mod
 from . import analysis as analysis_mod, cache as cache_mod, disasm, loader, schema, formats
 
 EXIT_OK, EXIT_DEGRADED, EXIT_FAILED, EXIT_USAGE, EXIT_INTERNAL = 0, 2, 3, 4, 5
+
+
+def _printable(text: str, width: int = 200) -> str:
+    """One line that any console code page can show."""
+    text = "".join(ch if ch.isprintable() else ch.encode("unicode_escape").decode("ascii") for ch in text)
+    if len(text) > width:
+        text = text[:width] + "..."
+    encoding = getattr(sys.stdout, "encoding", None) or "utf-8"
+    return text.encode(encoding, "backslashreplace").decode(encoding)
+
+
+def _print_identity(findings, limit: int = 20) -> None:
+    """Signer, version data and entitlements; certificates are read, not verified."""
+    for kind in ("signer", "info", "entitlement"):
+        values = list(dict.fromkeys(item.value for item in findings if item.kind == kind))
+        for value in values[:limit]:
+            print(_printable("%-11s %s" % (kind, value), 400))
+        if len(values) > limit:
+            print("%-11s ... %d more, use search --kind %s" % (kind, len(values) - limit, kind))
+
+
+def _app_diff(args) -> int | None:
+    """diff/report for Android and iOS files; None when the inputs are PE files or JSON graphs."""
+    try:
+        sides = []
+        for path in (args.left, args.right):
+            with open(path, "rb") as fh:
+                sides.append(fh.read())
+    except OSError:
+        return None  # the call-graph path reports it
+    if any(path.lower().endswith(".json") for path in (args.left, args.right)) or not any(
+            appdiff_mod.supported(formats.detect(data, path)) for data, path in zip(sides, (args.left, args.right))):
+        return None
+    try:
+        result = appdiff_mod.compare(sides[0], sides[1], args.left, args.right)
+    except ValueError as exc:
+        print(f"cannot compare: {exc}", file=sys.stderr)
+        return EXIT_USAGE
+    except Exception as exc:  # never leak tracebacks to the user
+        print(f"internal error: {exc.__class__.__name__}", file=sys.stderr)
+        return EXIT_INTERNAL
+    code = {"ok": EXIT_OK, "degraded": EXIT_DEGRADED, "failed": EXIT_FAILED}[result.status]
+    if args.cmd == "report":
+        document = report_mod.render_inventory(result, args.left, args.right, args.format)
+        if not args.out:
+            sys.stdout.buffer.write(document.encode("utf-8")) if hasattr(sys.stdout, "buffer") else sys.stdout.write(document)
+            return code
+        try:
+            with open(args.out, "w", encoding="utf-8", newline="\n") as fh:
+                fh.write(document)
+        except OSError as exc:
+            print(f"cannot write report: {exc}", file=sys.stderr)
+            return EXIT_USAGE
+        sys.stdout.write(json.dumps({"out": args.out, "format": args.format,
+                                     "bytes": len(document.encode("utf-8"))}) + chr(10))
+        return code
+    if args.json:
+        sys.stdout.write(json.dumps(result.as_dict()) + chr(10))
+        return code
+    print("compare %s%s" % (result.format, "  identical files" if result.identical else ""))
+    for group in result.groups:
+        if not (group.added or group.removed or group.changed or group.unchanged):
+            continue
+        print("%-38s +%d -%d ~%d =%d" % (group.title, len(group.added), len(group.removed),
+                                         len(group.changed), group.unchanged))
+        for mark, items in (("+", group.added), ("-", group.removed),
+                            ("~", ["%s: %s -> %s" % row for row in group.changed])):
+            for item in items[:5]:
+                print(_printable("  %s %s" % (mark, item), 300))
+            if len(items) > 5:
+                print("  %s ... %d more, use --json or report" % (mark, len(items) - 5))
+    for diag in result.diagnostics:
+        print(_printable("diag    %s: %s" % (diag.code, diag.message)))
+    return code
+
+
+def _search(args) -> int:
+    if not (args.query or args.urls or args.kind):
+        print("search requires a query, --urls or --kind", file=sys.stderr)
+        return EXIT_USAGE
+    if args.min_length < 1 or args.limit < 0:
+        print("--min-length must be >= 1 and --limit >= 0", file=sys.stderr)
+        return EXIT_USAGE
+    try:
+        match = search_mod.matcher(args.query, args.regex, args.case_sensitive)
+    except re.error as exc:
+        print(f"bad regular expression: {exc}", file=sys.stderr)
+        return EXIT_USAGE
+    try:
+        with open(args.path, "rb") as fh:
+            data = fh.read()
+    except OSError as exc:
+        print(f"cannot read input: {exc}", file=sys.stderr)
+        return EXIT_USAGE
+    try:
+        run = search_mod.search_urls if args.urls else search_mod.search
+        result = run(data, match, args.path, args.kind, args.min_length, not args.no_xref, args.workers)
+    except Exception as exc:  # never leak tracebacks to the user
+        print(f"internal error: {exc.__class__.__name__}", file=sys.stderr)
+        return EXIT_INTERNAL
+    shown = result.hits[:args.limit] if args.limit else result.hits
+    counts = search_mod.counts(result.hits)
+    if args.json:
+        sys.stdout.write(json.dumps({
+            "format": result.format, "status": result.status, "total": len(result.hits),
+            "shown": len(shown), "counts": counts, "matches": [hit.as_dict() for hit in shown],
+            "diagnostics": [d.canonical() for d in result.diagnostics]}) + chr(10))
+    else:
+        groups = search_mod.grouped(result.hits)
+        picked = groups[:args.limit or None]
+        print("matches %d%s, %d distinct%s" % (
+            len(result.hits), " (%s)" % ", ".join("%s=%d" % item for item in counts.items()) if counts else "",
+            len(groups),
+            "; showing first %d, use --limit 0 for all" % len(picked) if len(picked) < len(groups) else ""))
+        for group in picked:
+            hit, others = search_mod.merged(group), group[1:]
+            where = " ".join(filter(None, [
+                hit.member, "" if hit.offset is None else "%s:0x%x" % (hit.space, hit.offset),
+                "+%d more" % len(others) if others else ""]))
+            print(_printable("  %-10s %s%s" % (hit.kind, hit.value, "  [%s]" % where if where else ""), 400))
+            if hit.detail:
+                print(_printable("             %s" % hit.detail, 400))
+            if hit.sites:
+                extra = len(hit.sites) - 5
+                print("             used at %s%s in %s" % (
+                    ", ".join("0x%x" % s for s in hit.sites[:5]), " +%d" % extra if extra > 0 else "",
+                    ", ".join("0x%x" % s for s in hit.functions[:5]) or "?"))
+            elif hit.users:
+                extra = len(hit.users) - 5
+                print(_printable("             used by %s%s" % (
+                    ", ".join(hit.users[:5]), " +%d" % extra if extra > 0 else ""), 600))
+        for diag in result.diagnostics:
+            print(_printable("diag    %s: %s" % (diag.code, diag.message)))
+    return {"ok": EXIT_OK, "degraded": EXIT_DEGRADED, "failed": EXIT_FAILED}[result.status]
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -66,13 +203,13 @@ def main(argv: list[str] | None = None) -> int:
                     help="requests per minute per client (0 disables)")
     sv.add_argument("--allow-private-urls", action="store_true",
                     help="allow URLs that resolve to private addresses")
-    rp = sub.add_parser("report", help="render a diff report as Markdown or HTML")
+    rp = sub.add_parser("report", help="render a comparison of two files as Markdown or HTML")
     rp.add_argument("left")
     rp.add_argument("right")
     rp.add_argument("--format", choices=("md", "html"), default="md")
     rp.add_argument("--out", default="", help="write to this path instead of stdout")
     rp.add_argument("--ignore-thunks", action="store_true")
-    df = sub.add_parser("diff", help="diff two call graphs (JSON docs or PE files)")
+    df = sub.add_parser("diff", help="compare two versions: PE by call graph, .apk/.ipa/.dex/.so by content")
     df.add_argument("left")
     df.add_argument("right")
     df.add_argument("--json", action="store_true", help="emit JSON on stdout")
@@ -86,7 +223,28 @@ def main(argv: list[str] | None = None) -> int:
     fn.add_argument("--json", action="store_true", help="emit JSON array on stdout")
     fn.add_argument("--limit-bytes", type=int, default=0)
     fn.add_argument("--max-functions", type=int, default=200000)
+    se = sub.add_parser("search", help="search strings and names in any supported file")
+    se.add_argument("path")
+    se.add_argument("query", nargs="?", default="", help="text to find (case-insensitive substring)")
+    se.add_argument("--urls", action="store_true", help="find URLs; with a query, only URLs containing it")
+    se.add_argument("--regex", action="store_true", help="treat the query as a Python regular expression")
+    se.add_argument("--case-sensitive", action="store_true")
+    se.add_argument("--kind", action="append", choices=search_mod.KINDS, default=[],
+                    help="only this kind; repeat for several")
+    se.add_argument("--limit", type=int, default=100, help="matches to print (0 = all)")
+    se.add_argument("--min-length", type=int, default=strings_mod.MIN_LENGTH)
+    se.add_argument("--no-xref", action="store_true", help="PE: skip looking up where matches are used")
+    se.add_argument("--workers", type=int, default=6, help="worker processes for the xref pass")
+    se.add_argument("--json", action="store_true", help="emit JSON on stdout")
     args = parser.parse_args(argv)
+
+    if args.cmd == "search":
+        return _search(args)
+
+    if args.cmd in ("diff", "report"):
+        code = _app_diff(args)
+        if code is not None:
+            return code
 
     if args.cmd == "serve":
         root = None
@@ -356,6 +514,7 @@ def main(argv: list[str] | None = None) -> int:
             print("findings %d  diagnostics %d" % (len(multi.findings), len(multi.diagnostics)))
             for kind in sorted(counts):
                 print("  %-12s %d" % (kind, counts[kind]))
+            _print_identity(multi.findings)
             if dex_graph is not None:
                 stats = dex_graph.as_dict()["stats"]
                 print("dexgraph %d nodes / %d edges (methods scanned %d, framework hidden %d)" % (
@@ -422,6 +581,7 @@ def main(argv: list[str] | None = None) -> int:
         print("target  %s  %d bytes" % (result.target_sha256[:16], result.target_size))
         print("status  %s" % result.status)
         print("findings %d  diagnostics %d" % (len(result.findings), len(result.diagnostics)))
+        _print_identity(result.findings)
         print("functions %d" % extra["functions"])
         print("edges    %d  indirect_calls %d" % (extra["edges"], extra["indirect_calls"]))
         print("strings  %d (ascii=%d utf16le=%d) xref=%d%s" % (

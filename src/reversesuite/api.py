@@ -30,7 +30,7 @@ from typing import Optional, Tuple
 from urllib.parse import urlsplit
 import urllib.parse
 
-from . import analysis, callgraph, diff as diff_mod, formats, functions, loader, pe_code, report as report_mod, rules, schema, strings
+from . import analysis, appdiff, callgraph, diff as diff_mod, formats, functions, loader, pe_code, report as report_mod, rules, schema, search as search_mod, strings
 
 MAX_BODY = 64 * 1024
 MAX_UPLOAD = 256 * 1024 * 1024
@@ -80,6 +80,13 @@ def _looks_like_supported(data: bytes) -> bool:
     return len(data) >= 4 and any(data.startswith(hint) for hint in SUPPORTED_MAGIC_HINTS)
 
 
+def _identity(findings) -> list:
+    """Signer, version data and entitlements, kept apart from the findings_limit cut."""
+    kinds = ("signer", "info", "entitlement")
+    pairs = dict.fromkeys((f.kind, f.value) for f in findings if f.kind in kinds)
+    return [{"kind": kind, "value": value} for kind, value in sorted(pairs, key=lambda p: kinds.index(p[0]))]
+
+
 def analyze_bytes(data: bytes, workers: int = 1, valueflow: bool = False,
                   filename: str = "", dex_all_methods: bool = False,
                   dex_dispatch: bool = False, graph_limit: int = 0,
@@ -101,6 +108,7 @@ def analyze_bytes(data: bytes, workers: int = 1, valueflow: bool = False,
             doc["dex_graph"] = graph.as_dict()
             if graph_limit:
                 doc["dex_graph"] = analysis.trim_graph(doc["dex_graph"], int(graph_limit))
+        doc["identity"] = _identity(multi.findings)
         counts: dict = {}
         for item in doc.get("findings", []):
             counts[item["kind"]] = counts.get(item["kind"], 0) + 1
@@ -133,7 +141,25 @@ def analyze_bytes(data: bytes, workers: int = 1, valueflow: bool = False,
         functions.to_findings(found) + strings.to_findings(items) + callgraph.to_findings(graph)))
     doc = result.canonical()
     doc["graph"] = graph.as_dict()
+    doc["identity"] = _identity(result.findings)
     return doc
+
+
+MAX_QUERY = 500
+MAX_DIFF_ROWS = 500
+MAX_SEARCH_RESULTS = 2000
+
+
+def search_bytes(data: bytes, query: str, filename: str = "", kinds=(), urls: bool = False,
+                 limit: int = 200, workers: int = 1) -> dict:
+    """Search one file; repeated text is one row with the number of copies."""
+    run = search_mod.search_urls if urls else search_mod.search
+    result = run(data, search_mod.matcher(query), filename, kinds, workers=workers)
+    groups = search_mod.grouped(result.hits)
+    rows = [dict(search_mod.merged(group).as_dict(), copies=len(group)) for group in groups[:limit]]
+    return {"format": result.format, "status": result.status, "total": len(result.hits),
+            "distinct": len(groups), "counts": search_mod.counts(result.hits), "matches": rows,
+            "diagnostics": [d.canonical() for d in result.diagnostics]}
 
 
 def _attachment_name(path: str, fmt: str) -> str:
@@ -263,7 +289,7 @@ UI_HTML = r"""<!DOCTYPE html>
 <style>
 body{font:14px/1.5 system-ui,sans-serif;margin:2rem;max-width:72rem;color:#111}
 h1{margin:0 0 .3rem}h2{margin:1.6rem 0 .4rem;font-size:1.05rem}
-input,button,textarea{font:inherit;padding:.3rem .5rem}
+input,button,textarea,select{font:inherit;padding:.3rem .5rem}
 input[type=password]{min-width:26rem}
 textarea{width:34rem;min-height:2.2rem;font-family:ui-monospace,monospace;font-size:12px;resize:vertical;white-space:pre}
 pre{background:#f4f4f4;padding:1rem;overflow:auto;max-height:22rem;white-space:pre-wrap}
@@ -280,6 +306,7 @@ th{background:#f7f7f7}.muted{color:#666}
 .drop{display:flex;flex-direction:column;gap:.25rem}.drop.dragover textarea,.row.dragover textarea{outline:2px dashed #3b82f6}
 .pill{display:inline-block;padding:.1rem .55rem;border-radius:999px;font-size:12px;font-weight:600}
 .ok{background:#d7f5dd;color:#12602a}.bad{background:#ffe0e0;color:#8a1c1c}
+details{margin:.5rem 0}#tables details td{overflow-wrap:anywhere}#found td{overflow-wrap:anywhere}#found td:first-child,#found th{white-space:nowrap}
 </style></head><body>
 <h1>ReverseSuite <span id="status" class="pill bad">checking...</span></h1>
 <p class="muted">Static analysis for Windows PE, iOS Mach-O (.ipa) and Android (.apk/.dex/.so):
@@ -299,6 +326,27 @@ th{background:#f7f7f7}.muted{color:#666}
 <p class="muted" id="uploadstate"></p>
 <p class="muted" id="roothint"></p>
 <pre id="out">ready</pre>
+<h2>Search</h2>
+<div class="row">
+  <input id="query" type="search" maxlength="500" size="40" aria-label="Text to find"
+         placeholder="Text to find in the file above">
+  <select id="kinds" aria-label="Where to search">
+    <option value="">everything</option>
+    <option value="string">text strings</option>
+    <option value="resource">app resources (screen text)</option>
+    <option value="import,method_ref">APIs it calls</option>
+    <option value="class,method,field,symbol,export">its own code names</option>
+    <option value="permission,component,package">permissions and components</option>
+    <option value="library">libraries and SDKs</option>
+    <option value="check">security settings to review</option>
+    <option value="signer,info,entitlement">signer and app info</option>
+    <option value="file">packaged file names</option>
+  </select>
+  <label><input id="urls" type="checkbox"> URLs only</label>
+  <button id="search">search</button>
+</div>
+<p class="muted" id="searchstate" role="status"></p>
+<div id="found"></div>
 <h2>Diff &amp; Report</h2>
 <div class="row" id="drop-diff">
   <div class="drop">
@@ -368,6 +416,10 @@ th{background:#f7f7f7}.muted{color:#666}
     rate_limited: "Too many requests - wait a moment and try again",
     url_blocked: "URL blocked (private or link-local) - use a local file instead",
     url_unreachable: "Could not open that URL - check the link or use a local file",
+    url_host_not_allowed: "URL blocked (private or link-local) - use a local file instead",
+    different_formats: "These two files are not the same kind - choose two versions of the same app",
+    bad_query: "Enter the text to find (up to 500 characters)",
+    search_failed: "Could not search this file",
     too_large: "File exceeds the 256 MB limit",
     invalid_json: "Invalid request - try again",
     method_not_allowed: "Command not supported",
@@ -381,7 +433,7 @@ th{background:#f7f7f7}.muted{color:#666}
     if (code && ERROR_HINTS[code]) return ERROR_HINTS[code];
     if (status === 400) {
       if (kind === "diff") return "Enter both files to diff";
-      if (kind === "analyze") return "Enter the path of the file to analyze";
+      if (kind === "analyze" || kind === "search") return "Enter the path of the file to analyze";
       return "Invalid request - check the values you entered";
     }
     return "Something went wrong (" + status + ") - try again";
@@ -428,11 +480,66 @@ th{background:#f7f7f7}.muted{color:#666}
           " edges (" + doc.dex_graph.stats.hidden_framework + " framework calls hidden)");
       }
       lines.push(doc.diagnostics.length ? "diagnostics: " + doc.diagnostics.map(function (d) { return d.code; }).join(", ") : "diagnostics: none");
+      var about = doc.identity || [];
+      if (about.length) lines.push("", "about this file (certificates are read, not verified):");
+      about.slice(0, 30).forEach(function (fact) { lines.push("  " + fact.kind + ": " + fact.value); });
+      if (about.length > 30) lines.push("  ... " + (about.length - 30) + " more - search under signer and app info");
       $("out").textContent = lines.join(String.fromCharCode(10));
     }).catch(function (err) {
       $("out").textContent = err.message;
     });
   };
+
+  function hex(value) { return "0x" + value.toString(16); }
+
+  function searchRows(rows) {
+    return "<table><tr><th>type</th><th>value</th><th>found in</th><th>used by</th></tr>" +
+      rows.map(function (row) {
+        var value = row.value.length > 400 ? row.value.slice(0, 400) + "..." : row.value;
+        var where = (row.member ? row.member + " " : "") +
+          (row.offset === null ? "" : (row.space === "file" ? "file offset " : "") + hex(row.offset)) +
+          (row.copies > 1 ? " (+" + (row.copies - 1) + " more)" : "");
+        var users = (row.users.length ? row.users : row.functions.map(hex)).slice(0, 5).join(", ") +
+          (row.user_count > 5 ? " +" + (row.user_count - 5) : "");
+        return "<tr><td>" + esc(row.kind) + "</td><td>" + esc(value) +
+          (row.detail ? '<div class="muted">' + esc(row.detail.slice(0, 400)) + "</div>" : "") + "</td><td>" + esc(where) +
+          "</td><td>" + esc(users) + "</td></tr>";
+      }).join("") + "</table>";
+  }
+
+  $("search").onclick = function () {
+    var target = $("path").value.trim();
+    var query = $("query").value.trim();
+    $("found").innerHTML = "";
+    if (!target && !uploaded.analyze) {
+      $("searchstate").textContent = "Choose a file in the Analyze box first";
+      return;
+    }
+    if (!query && !$("urls").checked && !$("kinds").value) {
+      $("searchstate").textContent = "Enter the text to find, choose a group, or tick URLs only";
+      return;
+    }
+    $("searchstate").textContent = "searching...";
+    $("search").disabled = true;
+    call("/search", { path: target, upload_id: uploaded.analyze || "", query: query,
+                      urls: $("urls").checked, limit: 200,
+                      kinds: $("kinds").value ? $("kinds").value.split(",") : [] }, "search").then(function (text) {
+      var doc = JSON.parse(text);
+      var lines = [];
+      if (doc.status === "failed") lines.push("This file could not be searched");
+      else if (!doc.distinct) lines.push("No matches");
+      else lines.push(doc.distinct + (doc.distinct === 1 ? " result" : " results") + (doc.total > doc.distinct ? " (" + doc.total + " with repeats)" : "") +
+        (doc.matches.length < doc.distinct ? ", showing the first " + doc.matches.length + " - refine the text to see the rest" : ""));
+      doc.diagnostics.forEach(function (d) { lines.push((d.severity === "info" ? "note: " : "warning: ") + d.message); });
+      $("searchstate").innerHTML = lines.map(esc).join("<br>");
+      if (doc.matches.length) $("found").innerHTML = searchRows(doc.matches);
+    }).catch(function (err) {
+      $("searchstate").textContent = err.message;
+    }).then(function () { $("search").disabled = false; });
+  };
+  $("query").addEventListener("keydown", function (ev) {
+    if (ev.key === "Enter" && !$("search").disabled) $("search").click();
+  });
 
   function table(title, rows, columns) {
     if (!rows.length) return '<p class="muted">' + esc(title) + ": none</p>";
@@ -445,6 +552,36 @@ th{background:#f7f7f7}.muted{color:#666}
     }).join("");
     var more = rows.length > 200 ? '<p class="muted">... and ' + (rows.length - 200) + " more</p>" : "";
     return "<h3>" + esc(title) + " (" + rows.length + ")</h3><table><tr>" + head + "</tr>" + body + "</table>" + more;
+  }
+
+  function showApps(doc) {
+    window.__lastDiff = null;
+    var notes = doc.diagnostics.map(function (d) { return d.severity + ": " + d.message; });
+    if (doc.identical) notes.unshift("The two files are identical.");
+    $("summary").innerHTML = notes.map(esc).join("<br>");
+    var rows = doc.groups.map(function (g) {
+      return { group: g.title, added: g.counts.added, removed: g.counts.removed,
+               changed: g.counts.changed, unchanged: g.counts.unchanged };
+    }).filter(function (r) { return r.added || r.removed || r.changed || r.unchanged; });
+    var html = table("Comparison", rows, ["group", "added", "removed", "changed", "unchanged"]);
+    doc.groups.forEach(function (g) {
+      var changes = [];
+      g.added.slice(0, 100).forEach(function (v) { changes.push({ change: "added", name: v }); });
+      g.removed.slice(0, 100).forEach(function (v) { changes.push({ change: "removed", name: v }); });
+      g.changed.slice(0, 100).forEach(function (c) {
+        changes.push({ change: "changed", name: c.name, before: c.left.slice(0, 300), after: c.right.slice(0, 300) });
+      });
+      var total = g.counts.added + g.counts.removed + g.counts.changed;
+      if (!total) return;
+      html += "<details" + (total <= 30 ? " open" : "") + "><summary>" + esc(g.title) + " (" + total +
+        (total > changes.length ? ", showing " + changes.length : "") + ")</summary><table><tr><th>change</th>" +
+        "<th>name</th><th>before</th><th>after</th></tr>" + changes.map(function (c) {
+          return "<tr><td>" + c.change + "</td><td>" + esc(c.name.slice(0, 400)) + "</td><td>" + esc(c.before || "") +
+            "</td><td>" + esc(c.after || "") + "</td></tr>";
+        }).join("") + "</table></details>";
+    });
+    $("tables").innerHTML = html;
+    $("diffstate").textContent = doc.status === "failed" ? "one of the files could not be read" : "done";
   }
 
   $("diff").onclick = function () {
@@ -461,6 +598,7 @@ th{background:#f7f7f7}.muted{color:#666}
                     left_upload_id: uploaded.left || "", right_upload_id: uploaded.right || "",
                     ignore_thunks: $("thunks").checked }).then(function (text) {
       var doc = JSON.parse(text);
+      if (doc.mode === "inventory") { showApps(doc); return; }
       window.__lastDiff = doc;
       var s = doc.summary;
       $("summary").textContent = "nodes +" + s.nodes.added + " -" + s.nodes.removed +
@@ -896,6 +1034,7 @@ th{background:#f7f7f7}.muted{color:#666}
       method: "POST",
       headers: { "Content-Type": "application/json", "Authorization": "Bearer " + token() },
       body: JSON.stringify({ left_path: $("left").value.trim(), right_path: $("right").value.trim(),
+                             left_upload_id: uploaded.left || "", right_upload_id: uploaded.right || "",
                              format: "html", ignore_thunks: $("thunks").checked })
     }).then(function (res) {
       if (!res.ok) throw new Error("http " + res.status);
@@ -1143,6 +1282,45 @@ def make_handler(token: str, root: Optional[Path], workers: int = 1,
                     if tempdir:
                         shutil.rmtree(tempdir, ignore_errors=True)
                 return
+            if route == "/search":
+                query = payload.get("query", "")
+                kinds = payload.get("kinds") or []
+                urls = bool(payload.get("urls", False))
+                if not isinstance(query, str) or len(query) > MAX_QUERY or not (query or urls or kinds):
+                    self._send(400, {"error": "bad_query"})
+                    return
+                if not isinstance(kinds, list) or not all(k in search_mod.KINDS for k in kinds):
+                    self._send(400, {"error": "bad_kind"})
+                    return
+                try:
+                    limit = min(max(int(payload.get("limit", 200)), 1), MAX_SEARCH_RESULTS)
+                except (TypeError, ValueError):
+                    self._send(400, {"error": "bad_limit"})
+                    return
+                upload_id = str(payload.get("upload_id", "")).strip()
+                raw_path = str(payload.get("path", "")).strip()
+                tempdirs = []
+                try:
+                    if upload_id:
+                        target = self._resolve_upload(upload_id)
+                        error = None if target else "upload_not_found"
+                    else:
+                        target, error = self._acquire(raw_path, tempdirs)
+                    if error is None and not target.is_file():
+                        error = "path_not_found"
+                    if error:
+                        self._send(403 if error == "path_not_allowed" else 400, {"error": error})
+                        return
+                    doc = search_bytes(target.read_bytes(), query, str(target), kinds, urls, limit, workers)
+                except Exception as exc:
+                    self._send(400, {"error": "search_failed", "detail": exc.__class__.__name__})
+                    return
+                finally:
+                    for leftover in tempdirs:
+                        shutil.rmtree(leftover, ignore_errors=True)
+                doc["source"] = target.name if upload_id else raw_path
+                self._send(200, doc)
+                return
             if route in ("/diff", "/report"):
                 fmt = str(payload.get("format", "html")).lower()
                 if route == "/report" and fmt not in ("html", "md", "markdown"):
@@ -1153,6 +1331,7 @@ def make_handler(token: str, root: Optional[Path], workers: int = 1,
                 left_raw = str(payload.get("left_path", "")).strip()
                 right_raw = str(payload.get("right_path", "")).strip()
                 tempdirs = []
+                apps = None
                 try:
                     left = self._resolve_upload(left_upload) if left_upload else None
                     right = self._resolve_upload(right_upload) if right_upload else None
@@ -1169,8 +1348,16 @@ def make_handler(token: str, root: Optional[Path], workers: int = 1,
                     if not left.is_file() or not right.is_file():
                         self._send(400, {"error": "path_not_found"})
                         return
-                    result = diff_mod.diff_graphs(callgraph.build(left.read_bytes()).as_dict(),
-                                                  callgraph.build(right.read_bytes()).as_dict(),
+                    sides = left.read_bytes(), right.read_bytes()
+                    if any(appdiff.supported(formats.detect(data, path.name))
+                           for data, path in zip(sides, (left, right))):
+                        try:
+                            apps = appdiff.compare(sides[0], sides[1], left.name, right.name)
+                        except ValueError:
+                            self._send(400, {"error": "different_formats"})
+                            return
+                    result = None if apps else diff_mod.diff_graphs(callgraph.build(sides[0]).as_dict(),
+                                                  callgraph.build(sides[1]).as_dict(),
                                                   ignore_thunks=bool(payload.get("ignore_thunks", False)))
                 except Exception as exc:
                     self._send(500, {"error": "diff_failed", "detail": exc.__class__.__name__})
@@ -1181,12 +1368,13 @@ def make_handler(token: str, root: Optional[Path], workers: int = 1,
                     for leftover in tempdirs:
                         shutil.rmtree(leftover, ignore_errors=True)
                 if route == "/diff":
-                    doc = result.as_dict()
+                    doc = apps.as_dict(MAX_DIFF_ROWS) if apps else result.as_dict()
                     doc["left"] = str(left)
                     doc["right"] = str(right)
                     self._send(200, doc)
                     return
-                document = report_mod.render(result, left.name, right.name, fmt)
+                document = (report_mod.render_inventory(apps, left.name, right.name, fmt) if apps
+                            else report_mod.render(result, left.name, right.name, fmt))
                 body = document.encode("utf-8")
                 self.send_response(200)
                 self.send_header("Content-Type", "text/html; charset=utf-8" if fmt == "html"

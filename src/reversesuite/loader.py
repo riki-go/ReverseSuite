@@ -144,6 +144,11 @@ def parse(data: bytes) -> AnalysisResult:
     except LoadError as exc:
         return _failed(data, exc.code, exc.message, exc.offset)
 
+    from . import identity  # identity reads through this module
+    facts = identity.of_pe(data)
+    findings.extend(fact.finding() for fact in facts.items)
+    diags.extend(facts.diagnostics)
+
     return AnalysisResult(
         target_sha256=_sha(data), target_kind="pe", target_size=len(data),
         status=status, findings=findings, diagnostics=diags,
@@ -414,6 +419,27 @@ def text_bytes(data: bytes) -> bytes:
     if sec is None:
         raise ValueError("no code section")
     return data[sec.raw_ptr:sec.raw_ptr + sec.raw_size]
+
+
+def export_names(data: bytes) -> List[str]:
+    """Names in the export directory, in file order."""
+    found = sections(data)
+    rva, size = _data_dir(data, _u32(data, 0x3C), 0)
+    off = _rva_to_off(found, rva) if rva and size else None
+    if off is None or off + 40 > len(data):
+        return []
+    table = _rva_to_off(found, _u32(data, off + 32))
+    out: List[str] = []
+    for i in range(min(_u32(data, off + 24), MAX_EXPORTS) if table is not None else 0):
+        if table + i * 4 + 4 > len(data):
+            break
+        at = _rva_to_off(found, _u32(data, table + i * 4))
+        if at is None:
+            continue
+        end = data.find(b"\x00", at, at + 4096)
+        if end > at:
+            out.append(data[at:end].decode("latin-1"))
+    return out
 
 
 def export_addresses(data: bytes) -> list[int]:

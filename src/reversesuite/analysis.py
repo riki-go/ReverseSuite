@@ -14,9 +14,10 @@ import hashlib
 from typing import List, Optional, Sequence, Tuple
 
 from . import functions as functions_mod
-from . import loader, rules, schema, strings as strings_mod
+from . import identity, loader, rules, schema, strings as strings_mod
 from .formats import (FORMAT_APK, FORMAT_DEX, FORMAT_ELF, FORMAT_IPA, FORMAT_MACHO, FORMAT_PE,
                       FORMAT_UNKNOWN, BinaryImage, FormatError, detect, load)
+from .formats import arsc as arsc_mod
 from .formats import axml as axml_mod
 from .formats import container as container_mod
 from .formats import dex as dex_mod
@@ -110,6 +111,10 @@ def _analyze_image(data: bytes, image: BinaryImage, min_string_length: int,
             evidence=[schema.Evidence(offset=int(rng[0]), space="file",
                                       rule="macho.encryption.detect")],
         ))
+
+    facts = identity.of_macho(data, image.signature)
+    findings.extend(fact.finding() for fact in facts.items)
+    diags.extend(facts.diagnostics)
 
     if image.entry is not None:
         findings.append(schema.Finding(
@@ -346,6 +351,15 @@ def _manifest_findings(manifest: "axml_mod.Manifest") -> List[schema.Finding]:
     return out
 
 
+def package_members(fmt: str, parts) -> List[Tuple[str, str, bytes]]:
+    """(kind, name, bytes) of every member that holds code."""
+    if fmt == FORMAT_APK:
+        return ([("dex", name, payload) for name, payload in parts.dex]
+                + [("so", "%s/%s" % (abi, name), payload) for abi, name, payload in parts.libs])
+    members = [("macho", parts.binary_name, parts.binary)] if parts.binary else []
+    return members + [("macho", name, payload) for name, payload in parts.embedded]
+
+
 def _analyze_container(data: bytes, filename: str, fmt: str, min_string_length: int,
                        do_functions: bool, include_members: bool) -> schema.AnalysisResult:
     try:
@@ -357,6 +371,7 @@ def _analyze_container(data: bytes, filename: str, fmt: str, min_string_length: 
     diags: List[schema.Diagnostic] = []
     status = "ok"
     package_rule = "package.container.parse"
+    members = package_members(fmt, parts)
 
     manifest_findings: List[schema.Finding] = []
     if fmt == FORMAT_APK and parts.manifest:
@@ -369,8 +384,6 @@ def _analyze_container(data: bytes, filename: str, fmt: str, min_string_length: 
         if manifest is not None:
             manifest_findings = _manifest_findings(manifest)
     if fmt == FORMAT_APK:
-        members = [("dex", name, payload) for name, payload in parts.dex]
-        members += [("so", "%s/%s" % (abi, name), payload) for abi, name, payload in parts.libs]
         meta = parts.as_dict()
         summary = "format=apk;package=%s;version=%s;dex=%d;libs=%d;manifest=%s" % (
             (manifest.package if fmt == FORMAT_APK and parts.manifest and "manifest" in dir() and manifest else ""),
@@ -381,10 +394,6 @@ def _analyze_container(data: bytes, filename: str, fmt: str, min_string_length: 
                                            "warn", {}))
             status = "degraded"
     else:
-        members = []
-        if parts.binary:
-            members.append(("macho", parts.binary_name, parts.binary))
-        members += [("macho", name, payload) for name, payload in parts.embedded]
         for name in parts.skipped:
             if name in parts.frameworks or name in parts.plugins:
                 diags.append(schema.Diagnostic("package.member.too_large",
@@ -407,6 +416,21 @@ def _analyze_container(data: bytes, filename: str, fmt: str, min_string_length: 
         level="L0", rule=package_rule,
         evidence=[schema.Evidence(offset=0, space="file", rule=package_rule)]))
     findings.extend(manifest_findings)
+
+    facts = (identity.of_apk(data) if fmt == FORMAT_APK
+             else identity.of_ipa(data, parts.app_dir, parts.plugins))
+    findings.extend(fact.finding() for fact in facts.items)
+    diags.extend(facts.diagnostics)
+    table = container_mod.member_bytes(data, "resources.arsc") if fmt == FORMAT_APK else None
+    if table:
+        try:
+            findings.append(schema.Finding(
+                kind="resources", value="strings=%d" % len(arsc_mod.strings(table)), confidence_permille=1000,
+                level="L0", rule="apk.resource.parse",
+                evidence=[schema.Evidence(offset=0, space="file", rule="apk.resource.parse")]))
+        except (axml_mod.AxmlError, *identity.DAMAGED) as exc:
+            diags.append(schema.Diagnostic("apk.resources.unparsed", "resources.arsc could not be read: %s" % exc,
+                                           "warn", {}))
 
     if not include_members:
         return schema.AnalysisResult(

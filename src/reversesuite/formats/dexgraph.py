@@ -8,7 +8,7 @@ from __future__ import annotations
 
 import struct
 from dataclasses import dataclass, field
-from typing import Dict, Iterator, List, Optional, Set, Tuple
+from typing import Dict, Iterator, List, Optional, Sequence, Set, Tuple
 
 from . import dex as dex_mod
 
@@ -130,34 +130,33 @@ def _code_insns(data: bytes, code_off: int) -> Optional[bytes]:
     return data[start:end]
 
 
-def iter_invokes(insns: bytes, base_pc: int = 0) -> Iterator[Tuple[int, int, str, int]]:
-    """Yield (pc, opcode, kind, method_index) for every invoke instruction."""
-    units = struct.unpack_from("<%dH" % (len(insns) // 2), insns)
+def walk(units: Sequence[int]) -> Iterator[Tuple[int, int]]:
+    """Yield (pc, opcode) for every instruction; switch and array payloads are skipped."""
     total = len(units)
     pc = 0
     while pc < total:
         unit = units[pc]
         opcode = unit & 0xFF
-        if opcode == 0x00 and unit != 0x0000:
-            # payload pseudo-instruction: 0x0100 packed-switch, 0x0200 sparse-switch,
-            # 0x0300 fill-array-data - all carry their size in the second unit.
-            kind = unit >> 8
-            if kind in (0x01, 0x02):
-                size = units[pc + 1] if pc + 1 < total else 0
-                pc += size * 2 + 4
-            elif kind == 0x03:
-                width = units[pc + 1] if pc + 1 < total else 0
-                count = units[pc + 2] if pc + 2 < total else 0
-                length = (width * count + 1) // 2
-                pc += length + 4
+        if unit in (0x0100, 0x0200, 0x0300):
+            # packed-switch, sparse-switch and fill-array-data carry their size in front.
+            head = tuple(units[pc + 1:pc + 4]) + (0, 0, 0)
+            if unit == 0x0100:
+                pc += head[0] * 2 + 4
+            elif unit == 0x0200:
+                pc += head[0] * 4 + 2
             else:
-                pc += 1
+                pc += (head[0] * (head[1] | head[2] << 16) + 1) // 2 + 4
             continue
-        if opcode in INVOKE_KINDS and pc + 1 < total:
-            method_idx = units[pc + 1]
-            yield (base_pc + pc, opcode, INVOKE_KINDS[opcode], method_idx)
-        width = WIDTHS[opcode] if opcode < len(WIDTHS) else 1
-        pc += max(width, 1)
+        yield pc, opcode
+        pc += WIDTHS[opcode]
+
+
+def iter_invokes(insns: bytes, base_pc: int = 0) -> Iterator[Tuple[int, int, str, int]]:
+    """Yield (pc, opcode, kind, method_index) for every invoke instruction."""
+    units = struct.unpack_from("<%dH" % (len(insns) // 2), insns)
+    for pc, opcode in walk(units):
+        if opcode in INVOKE_KINDS and pc + 1 < len(units):
+            yield (base_pc + pc, opcode, INVOKE_KINDS[opcode], units[pc + 1])
 
 
 def _method_key(signature: str) -> Tuple[str, str]:

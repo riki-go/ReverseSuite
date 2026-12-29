@@ -17,6 +17,8 @@ FAT_MAGIC_64 = 0xCAFEBABF
 LC_SEGMENT = 0x1
 LC_SEGMENT_64 = 0x19
 LC_SYMTAB = 0x2
+LC_DYSYMTAB = 0xB
+LC_CODE_SIGNATURE = 0x1D
 LC_ENCRYPTION_INFO = 0x21
 LC_FUNCTION_STARTS = 0x26
 LC_ENCRYPTION_INFO_64 = 0x2C
@@ -33,6 +35,8 @@ MAX_SECTIONS = 512
 MAX_SYMBOLS = 200000
 MAX_NAME = 4096
 MAX_FUNCTION_STARTS = 2000000
+MAX_STUBS = 200000
+S_SYMBOL_STUBS = 0x8
 
 
 def is_macho(data: bytes) -> bool:
@@ -70,6 +74,29 @@ def _function_starts(blob: bytes, offset: int, size: int, text_vmaddr: int) -> L
             break
         address += delta
         out.append(address)
+    return out
+
+
+def _import_stubs(blob: bytes, sections, indirect: Tuple[int, int], symtab,
+                  is64: bool) -> List[Tuple[int, str]]:
+    """(address, imported name) of each stub, named by the indirect symbol table."""
+    table, total = indirect
+    symoff, nsyms, stroff, strsize = symtab
+    if table + total * 4 > len(blob) or stroff + strsize > len(blob):
+        return []
+    out: List[Tuple[int, str]] = []
+    for address, size, first, stub_size in sections:
+        for i in range(min(size // stub_size if stub_size else 0, total - first, MAX_STUBS)):
+            symbol = struct.unpack_from("<I", blob, table + (first + i) * 4)[0]
+            entry = symoff + symbol * (16 if is64 else 12)
+            if symbol >= nsyms or entry + 4 > len(blob):  # also the LOCAL and ABS markers
+                continue
+            name_at = struct.unpack_from("<I", blob, entry)[0]
+            end = blob.find(b"\0", stroff + name_at, stroff + strsize)
+            if name_at < strsize and end >= 0:
+                name = blob[stroff + name_at:end].decode("latin-1", "replace")
+                if name:
+                    out.append((address + i * stub_size, name))
     return out
 
 
@@ -140,6 +167,9 @@ def _load_thin(blob: bytes, cputype: int, base: int = 0, slice_count: int = 1) -
     encrypted_range = (0, 0)
     text_vmaddr: Optional[int] = None
     starts_range = (0, 0)
+    signature = (0, 0)
+    indirect = (0, 0)
+    stub_sections: List[Tuple[int, int, int, int]] = []  # address, size, first index, stub size
 
     cur = header_size
     index = 0
@@ -181,6 +211,9 @@ def _load_thin(blob: bytes, cputype: int, base: int = 0, slice_count: int = 1) -
                     addr, ssize, foff, _align, _reloff, _nreloc, flags = struct.unpack_from("<QQIIIII", blob, off + 32)
                 else:
                     addr, ssize, foff, _align, _reloff, _nreloc, flags = struct.unpack_from("<IIIIIII", blob, off + 32)
+                if flags & 0xFF == S_SYMBOL_STUBS:
+                    first, stub_size = struct.unpack_from("<II", blob, off + (68 if is64 else 60))
+                    stub_sections.append((addr, ssize, first, stub_size))
                 if ssize == 0 or foff + ssize > len(blob):
                     continue
                 executable = bool(flags & 0x80000000) or sectname in ("__text", "__stubs", "__stub_helper")
@@ -190,6 +223,13 @@ def _load_thin(blob: bytes, cputype: int, base: int = 0, slice_count: int = 1) -
             if cur + 24 <= len(blob):
                 symoff, nsyms, stroff, strsize = struct.unpack_from("<IIII", blob, cur + 8)
                 symtab = (symoff, nsyms, stroff, strsize)
+        elif cmd == LC_DYSYMTAB:
+            if cur + 64 <= len(blob):
+                indirect = struct.unpack_from("<II", blob, cur + 56)
+        elif cmd == LC_CODE_SIGNATURE:
+            if cur + 16 <= len(blob):
+                sig_off, sig_size = struct.unpack_from("<II", blob, cur + 8)
+                signature = (base + sig_off, sig_size)
         elif cmd in (LC_ENCRYPTION_INFO, LC_ENCRYPTION_INFO_64):
             if cur + 20 <= len(blob):
                 _cryptoff, _cryptsize, cryptid = struct.unpack_from("<III", blob, cur + 8)
@@ -249,6 +289,7 @@ def _load_thin(blob: bytes, cputype: int, base: int = 0, slice_count: int = 1) -
                     if name:
                         symbols.append((n_value, name))
     symbols.sort(key=lambda item: (item[0], item[1]))
+    stubs = _import_stubs(blob, stub_sections, indirect, symtab, is64) if symtab else []
 
     has_bitcode = any("__LLVM" in sec.name or "bitcode" in sec.name.lower() for sec in sections)
     meta = {
@@ -274,7 +315,7 @@ def _load_thin(blob: bytes, cputype: int, base: int = 0, slice_count: int = 1) -
         entry=entry, code=code, code_va=code_sec.va,
         exports=[addr for addr, _n in symbols], imports=sorted(set(undefined)),
         symbols=symbols, metadata=meta, diagnostics=diagnostics, target_kind="macho",
-        function_starts=starts,
+        function_starts=starts, import_stubs=stubs, image_base=text_vmaddr or 0, signature=signature,
     )
 
 

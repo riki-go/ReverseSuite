@@ -78,6 +78,13 @@ class BinaryImage:
     function_starts: List[int] = field(default_factory=list)
     # (start, size or None) from ELF unwind tables; may cover only part of the code.
     unwind_ranges: List[Tuple[int, Optional[int]]] = field(default_factory=list)
+    # real address = normalised address + shift; image_base is a real address.
+    shift: int = 0
+    image_base: int = 0
+    # (address, name) of the stubs through which code calls imported functions.
+    import_stubs: List[Tuple[int, str]] = field(default_factory=list)
+    # (file offset, size) of an embedded code signature.
+    signature: Tuple[int, int] = (0, 0)
 
     @property
     def kind(self) -> str:
@@ -114,7 +121,9 @@ def build_image(format: str, arch: str, bits: int, sections: List[SectionInfo],
                 diagnostics: Optional[List[Tuple[str, str]]] = None,
                 target_kind: str = "",
                 function_starts: Optional[List[int]] = None,
-                unwind_ranges: Optional[List[Tuple[int, Optional[int]]]] = None) -> BinaryImage:
+                unwind_ranges: Optional[List[Tuple[int, Optional[int]]]] = None,
+                import_stubs: Optional[List[Tuple[int, str]]] = None, image_base: int = 0,
+                signature: Tuple[int, int] = (0, 0)) -> BinaryImage:
     """Normalise raw sections into the 0x1000-based analysis address space."""
     shift = code_va - BASE_ADDRESS if code else 0
     norm_sections = [
@@ -148,7 +157,8 @@ def build_image(format: str, arch: str, bits: int, sections: List[SectionInfo],
         sections=norm_sections, exports=norm_exports, imports=list(imports or []),
         symbols=norm_symbols, metadata=dict(metadata or {}),
         diagnostics=list(diagnostics or []), target_kind=target_kind,
-        function_starts=norm_starts, unwind_ranges=norm_unwind,
+        function_starts=norm_starts, unwind_ranges=norm_unwind, shift=shift, image_base=image_base,
+        import_stubs=[(addr - shift, name) for addr, name in import_stubs or []], signature=signature,
     )
 
 

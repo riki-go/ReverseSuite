@@ -8,9 +8,10 @@ from __future__ import annotations
 import html
 from typing import Dict, List, Optional
 
-from . import diff as diff_mod
+from . import appdiff as appdiff_mod, diff as diff_mod
 
 MAX_ROWS = 50
+MAX_TEXT = 400
 
 
 def _rows(items: List, fmt, empty: str) -> List[str]:
@@ -126,3 +127,64 @@ def render(result: diff_mod.DiffResult, left: str = "left", right: str = "right"
     if fmt == "html":
         return render_html(result, left, right)
     raise ValueError("unknown format: %s" % fmt)
+
+
+def _inventory_sections(result: "appdiff_mod.AppDiff") -> List[tuple]:
+    """(heading, lines, total) for each group that changed."""
+    out = []
+    for group in result.groups:
+        changed = ["%s: %s -> %s" % (name, old or "-", new or "-") for name, old, new in group.changed[:MAX_ROWS]]
+        for word, lines, total in (("added", group.added, len(group.added)),
+                                   ("removed", group.removed, len(group.removed)),
+                                   ("changed", changed, len(group.changed))):
+            if total:
+                out.append(("%s: %s" % (group.title, word), [line[:MAX_TEXT] for line in lines[:MAX_ROWS]], total))
+    return out
+
+
+def render_inventory(result: "appdiff_mod.AppDiff", left: str = "left", right: str = "right",
+                     fmt: str = "md") -> str:
+    """App comparison as Markdown or standalone HTML; every value comes from untrusted files."""
+    if fmt not in ("md", "markdown", "html"):
+        raise ValueError("unknown format: %s" % fmt)
+    as_html = fmt == "html"
+    sections = _inventory_sections(result)
+    counts = [(g.title, len(g.added), len(g.removed), len(g.changed), g.unchanged) for g in result.groups]
+    notes = ["%s: %s" % (d.severity, d.message) for d in result.diagnostics]
+    if result.status != "failed" and not sections:
+        notes.append("The files are identical." if result.identical else "No changes detected.")
+    if not as_html:
+        def code(text: str) -> str:
+            clean = " ".join(text.split()).replace("`", "'")
+            return "`%s`" % clean
+        lines = ["# ReverseSuite app comparison", "", "- left: %s" % code(left), "- right: %s" % code(right)]
+        lines += ["- %s" % code(note) for note in notes]
+        lines += ["", "| group | added | removed | changed | unchanged |", "| --- | --- | --- | --- | --- |"]
+        lines += ["| %s | %d | %d | %d | %d |" % row for row in counts if any(row[1:])]
+        for heading, items, total in sections:
+            lines += ["", "## %s (%d)" % (heading, total), ""] + ["- %s" % code(item) for item in items]
+            more = _truncated(total)
+            lines += ["- %s" % more] if more else []
+        return "\n".join(lines) + "\n"
+    esc = html.escape
+    parts = ["<!DOCTYPE html>", "<html lang=\"en\"><head><meta charset=\"utf-8\">",
+             "<title>ReverseSuite app comparison</title>",
+             "<style>body{font:14px/1.5 system-ui,sans-serif;margin:2rem;color:#111}"
+             "table{border-collapse:collapse;margin:1rem 0}"
+             "td,th{border:1px solid #ccc;padding:.25rem .6rem;text-align:left}"
+             "code{background:#f3f3f3;padding:.1rem .3rem;overflow-wrap:anywhere}</style></head><body>",
+             "<h1>ReverseSuite app comparison</h1>",
+             "<p>left: <code>%s</code><br>right: <code>%s</code></p>" % (esc(left), esc(right))]
+    parts += ["<p>%s</p>" % esc(note) for note in notes]
+    parts.append("<table><tr><th>group</th><th>added</th><th>removed</th><th>changed</th><th>unchanged</th></tr>")
+    parts += ["<tr><td>%s</td><td>%d</td><td>%d</td><td>%d</td><td>%d</td></tr>" % ((esc(row[0]),) + row[1:])
+              for row in counts if any(row[1:])]
+    parts.append("</table>")
+    for heading, items, total in sections:
+        parts += ["<h2>%s (%d)</h2>" % (esc(heading), total), "<ul>"]
+        parts += ["<li><code>%s</code></li>" % esc(item) for item in items]
+        more = _truncated(total)
+        parts += ["<li>%s</li>" % more] if more else []
+        parts.append("</ul>")
+    parts.append("</body></html>")
+    return "\n".join(parts) + "\n"

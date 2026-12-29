@@ -8,7 +8,7 @@ from __future__ import annotations
 
 import struct
 from dataclasses import dataclass, field
-from typing import Dict, List, Optional, Tuple
+from typing import Dict, Iterator, List, Optional, Tuple
 
 RES_XML_TYPE = 0x0003
 RES_STRING_POOL_TYPE = 0x0001
@@ -46,6 +46,7 @@ class Component:
     name: str
     exported: Optional[bool] = None
     permission: str = ""
+    exported_by_filter: bool = False  # exported is not set, and an intent filter opens it
 
     def as_dict(self) -> dict:
         return {"tag": self.tag, "name": self.name, "exported": self.exported,
@@ -152,6 +153,28 @@ def _typed_value(data: bytes, offset: int, size: int, strings: List[str]) -> obj
     return value
 
 
+def as_bool(value: object) -> Optional[bool]:
+    """A boolean attribute; None when it is missing or refers to a resource."""
+    if isinstance(value, str):
+        return {"true": True, "false": False, "1": True, "0": False}.get(value.strip().lower())
+    return None if value is None else bool(value)
+
+
+def elements(data: bytes) -> Iterator[Tuple[str, Dict[str, object]]]:
+    """Every start element of a compiled XML file: (tag, attributes)."""
+    strings: List[str] = []
+    cursor = struct.unpack_from("<H", data, 2)[0]
+    while cursor + 8 <= len(data):
+        kind, header, size = struct.unpack_from("<HHI", data, cursor)
+        if size < 8 or cursor + size > len(data):
+            return
+        if kind == RES_STRING_POOL_TYPE and not strings:
+            strings = _read_string_pool(data, cursor, header, size)
+        elif kind == RES_XML_START_ELEMENT_TYPE:
+            yield _parse_start_element(data, cursor, header, strings)
+        cursor += size
+
+
 def parse(data: bytes, max_components: int = 2000) -> Manifest:
     if not is_axml(data):
         raise AxmlError("axml.header.magic", "not a binary AndroidManifest.xml")
@@ -165,6 +188,7 @@ def parse(data: bytes, max_components: int = 2000) -> Manifest:
     depth = 0
     inside_manifest = False
     current_component: Optional[Component] = None
+    open_component: Optional[Component] = None  # in it now, and exported is not set
     pending_action = False
     cursor = header_size
     chunks = 0
@@ -199,11 +223,14 @@ def parse(data: bytes, max_components: int = 2000) -> Manifest:
                 if feature:
                     manifest.features.append(feature)
             elif tag == "application" and inside_manifest:
-                manifest.debuggable = bool(attrs.get("debuggable", False))
+                manifest.debuggable = bool(as_bool(attrs.get("debuggable")))
                 if "allowBackup" in attrs:
-                    manifest.allow_backup = bool(attrs["allowBackup"])
+                    manifest.allow_backup = as_bool(attrs["allowBackup"])
                 if "usesCleartextTraffic" in attrs:
-                    manifest.uses_cleartext = bool(attrs["usesCleartextTraffic"])
+                    manifest.uses_cleartext = as_bool(attrs["usesCleartextTraffic"])
+            elif tag == "intent-filter":
+                if open_component is not None:
+                    open_component.exported_by_filter = True
             elif tag == "action" and current_component is not None:
                 if str(attrs.get("name", "")) == "android.intent.action.MAIN":
                     pending_action = True
@@ -215,11 +242,12 @@ def parse(data: bytes, max_components: int = 2000) -> Manifest:
                 component = Component(
                     tag=tag,
                     name=str(attrs.get("name", "") or ""),
-                    exported=bool(attrs["exported"]) if "exported" in attrs else None,
+                    exported=as_bool(attrs.get("exported")),
                     permission=str(attrs.get("permission", "") or ""),
                 )
                 if component.name and len(manifest.components) < max_components:
                     manifest.components.append(component)
+                open_component = None if "exported" in attrs else component
                 if tag in ("activity", "activity-alias"):
                     current_component = component
             stack.append((tag, attrs))
@@ -229,7 +257,7 @@ def parse(data: bytes, max_components: int = 2000) -> Manifest:
                 name_idx = struct.unpack_from("<I", data, cursor + 20)[0]
                 tag = strings[name_idx].lower() if name_idx < len(strings) else ""
                 if tag in ("activity", "service", "receiver", "provider", "activity-alias"):
-                    current_component = None
+                    current_component = open_component = None
                     pending_action = False
                 if tag == "manifest":
                     inside_manifest = False

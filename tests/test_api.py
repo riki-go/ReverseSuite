@@ -495,6 +495,39 @@ class ApiTests(unittest.TestCase):
         self.assertIn('<textarea id="path"', text)
         self.assertIn('<textarea id="left"', text)
 
+    def test_search_path_and_upload(self):
+        status, body, _ = self.request("POST", "/search", {
+            "path": str(ROOT / "b.exe"), "query": "sleep", "kinds": ["import"]}, token=self.token)
+        doc = json.loads(body)
+        self.assertEqual((status, doc["total"], doc["distinct"]), (200, 1, 1))
+        self.assertEqual(doc["matches"][0]["value"], "KERNEL32.dll!Sleep")
+        self.assertIn(0x108E, doc["matches"][0]["functions"])
+        upload_id = self.upload(ROOT / "b.exe")
+        status, body, _ = self.open_request("POST", "/search", {"upload_id": upload_id, "query": "a", "limit": 3},
+                                       token=self.open_token)
+        doc = json.loads(body)
+        self.assertEqual((status, len(doc["matches"])), (200, 3))
+        self.assertGreater(doc["distinct"], 3)
+
+    def test_search_rejects_bad_requests(self):
+        inside = {"path": str(ROOT / "b.exe"), "query": "a"}
+        for change, expected, error in (
+                ({"query": ""}, 400, "bad_query"), ({"query": 5}, 400, "bad_query"),
+                ({"query": "a" * 501}, 400, "bad_query"), ({"kinds": ["nope"]}, 400, "bad_kind"),
+                ({"kinds": [[]]}, 400, "bad_kind"), ({"limit": "x"}, 400, "bad_limit"),
+                ({"path": str(ROOT / "missing.exe")}, 400, "path_not_found"),
+                ({"path": str(Path("README.md").resolve())}, 403, "path_not_allowed"),
+                ({"path": ""}, 400, "path_not_found"), ({"upload_id": "gone"}, 400, "upload_not_found")):
+            with self.subTest(change=change):
+                status, body, _ = self.request("POST", "/search", dict(inside, **change), token=self.token)
+                self.assertEqual((status, json.loads(body)["error"]), (expected, error))
+        self.assertEqual(self.request("POST", "/search", inside)[0], 401)
+
+    def test_ui_has_search_and_matches_dist(self):
+        for part in ('id="query"', 'id="search"', 'id="found"', '"/search"'):
+            self.assertIn(part, api.UI_HTML)
+        self.assertEqual(Path("dist/index.html").read_text(encoding="utf-8"), api.UI_HTML)
+
     def test_ui_shell_has_diff_section(self):
         status, text, _ = self.request("GET", "/")
         self.assertEqual(status, 200)

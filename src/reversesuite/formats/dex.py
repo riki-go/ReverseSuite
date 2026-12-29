@@ -183,6 +183,9 @@ def _read_class_data(data: bytes, inv: "DexInventory", class_defs_off: int,
             value, cursor = _uleb(data, cursor)
             counts.append(value)
         static_fields, instance_fields, direct_methods, virtual_methods = counts
+        # A field takes at least 2 bytes and a method 3; a damaged count would loop for hours.
+        if 2 * (static_fields + instance_fields) + 3 * (direct_methods + virtual_methods) > len(data) - cursor:
+            raise FormatError("dex.class_data.truncated", "class data extends past end of file", class_data_off)
         # skip field definitions (idx_diff, access_flags)
         for _ in range(static_fields + instance_fields):
             _v, cursor = _uleb(data, cursor)

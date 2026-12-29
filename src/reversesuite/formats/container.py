@@ -4,6 +4,7 @@ from __future__ import annotations
 import io
 import plistlib
 import zipfile
+import zlib
 from dataclasses import dataclass, field
 from typing import Dict, List, Optional, Tuple
 
@@ -91,8 +92,12 @@ def detect_kind(data: bytes, filename: str = "") -> str:
 def _read(archive: zipfile.ZipFile, info: zipfile.ZipInfo) -> Optional[bytes]:
     if info.file_size > MAX_MEMBER_BYTES:
         return None
-    with archive.open(info) as handle:
-        return handle.read(MAX_MEMBER_BYTES + 1)[:MAX_MEMBER_BYTES]
+    try:
+        with archive.open(info) as handle:
+            return handle.read(MAX_MEMBER_BYTES + 1)[:MAX_MEMBER_BYTES]
+    except (zipfile.BadZipFile, zlib.error, EOFError, OSError, RuntimeError, ValueError) as exc:
+        # damaged data, a password or a compression method that zipfile does not know
+        raise ContainerError("zip.member.unreadable", "cannot unpack %s: %s" % (info.filename, exc)) from exc
 
 
 def read_apk(data: bytes) -> ApkParts:
