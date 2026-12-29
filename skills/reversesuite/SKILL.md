@@ -106,7 +106,7 @@ UI รับไฟล์ `.apk`/`.ipa`/`.so`/`.dex` เพิ่มจาก `.e
 
 ```powershell
 & $py -m unittest discover -s tests -t tests
-# expected: OK (329 tests, 2 skipped เมื่อไม่มี objdump/gcc ที่ pin ไว้)
+# expected: OK (330 tests, 2 skipped เมื่อไม่มี objdump/gcc ที่ pin ไว้)
 & $py tests\e2e_ui.py    # opt-in: needs playwright + chromium
 & $py skills\validate_skills.py
 # expected: ผ่านทุก skill (name/description/หัวข้อครบ)

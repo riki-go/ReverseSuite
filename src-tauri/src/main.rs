@@ -4,7 +4,7 @@
 // 2. spawn the Python sidecar (`reversesuite-backend serve --root ... --port 0 --token ...`)
 // 3. show a 1200x800 window immediately, injecting the token into sessionStorage
 // 4. when the sidecar reports PORT=<n> on stderr, navigate to that origin
-// 5. kill the sidecar when the app exits
+// 5. when the app ends, the sidecar notices (--parent-pid), deletes its temporary files and exits
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
 use std::io::Write;
@@ -141,10 +141,10 @@ fn main() {
 
     app.run(|app_handle, event| {
         if let RunEvent::Exit = event {
-            log("exit: killing sidecar");
-            if let Some(child) = app_handle.state::<Backend>().0.lock().unwrap().take() {
-                let _ = child.kill();
-            }
+            // Do not kill the sidecar: its outer process unpacks to %TEMP%\_MEI* and can
+            // only delete that folder when it ends by itself.
+            log("exit: sidecar closes by itself");
+            drop(app_handle.state::<Backend>().0.lock().unwrap().take());
         }
     });
 }

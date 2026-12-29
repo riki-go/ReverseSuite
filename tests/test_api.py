@@ -1,6 +1,9 @@
 """Local API tests (AC-10): token, Host, Origin, path allowlist, no CORS wildcard."""
 import http.client
+import os
 import shutil
+import subprocess
+import sys
 import tempfile
 import time
 import json
@@ -522,6 +525,32 @@ class ApiTests(unittest.TestCase):
                 status, body, _ = self.request("POST", "/search", dict(inside, **change), token=self.token)
                 self.assertEqual((status, json.loads(body)["error"]), (expected, error))
         self.assertEqual(self.request("POST", "/search", inside)[0], 401)
+
+    @unittest.skipUnless(os.name == "nt", "the parent watch is Windows only")
+    def test_backend_leaves_no_temporary_files_when_the_app_closes(self):
+        temp = Path(tempfile.mkdtemp(prefix="close-"))
+        self.addCleanup(shutil.rmtree, temp, True)
+        app = subprocess.Popen([sys.executable, "-c", "input()"], stdin=subprocess.PIPE)
+        self.addCleanup(app.stdin.close)
+        env = dict(os.environ, TEMP=str(temp), TMP=str(temp),
+                   PYTHONPATH=os.pathsep.join(p for p in sys.path if p))
+        backend = subprocess.Popen([sys.executable, "-m", "reversesuite.cli", "serve", "--port", "0",
+                                    "--token", "t", "--parent-pid", str(app.pid)],
+                                   env=env, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL)
+        self.addCleanup(backend.stdout.close)
+        self.addCleanup(backend.kill)
+        self.addCleanup(app.kill)
+        port = json.loads(backend.stdout.readline())["port"]
+        conn = http.client.HTTPConnection("127.0.0.1", port, timeout=30)
+        conn.request("POST", "/upload", (ROOT / "b.exe").read_bytes(),
+                     {"Authorization": "Bearer t", "X-Filename": "b.exe"})
+        response = conn.getresponse()
+        self.assertEqual(response.status, 200, response.read())
+        conn.close()
+        self.assertTrue([p for p in temp.rglob("*") if p.is_file()])
+        app.kill()
+        self.assertEqual(backend.wait(timeout=30), 0)
+        self.assertEqual(list(temp.iterdir()), [])
 
     def test_ui_has_search_and_matches_dist(self):
         for part in ('id="query"', 'id="search"', 'id="found"', '"/search"'):

@@ -42,8 +42,32 @@ RATE_LIMIT_REQUESTS = 60
 RATE_LIMIT_WINDOW_S = 60.0
 
 
+_temp_dirs = []
+
+
+def _private_temp_dir(prefix: str, parent: Optional[str] = None) -> str:
+    path = tempfile.mkdtemp(prefix=prefix, dir=parent)
+    _temp_dirs.append(path)
+    return path
+
+
+def remove_temp_dirs(attempts: int = 20) -> None:
+    """Delete uploads and downloads; retry while a running request holds a file open."""
+    for _ in range(attempts):
+        for path in list(_temp_dirs):
+            shutil.rmtree(path, ignore_errors=True)
+            if not os.path.exists(path):
+                _temp_dirs.remove(path)
+        if not _temp_dirs:
+            return
+        time.sleep(0.1)
+
+
 def watch_parent(parent_pid: int) -> None:
-    """Exit when the desktop wrapper dies, so no orphaned backend is left behind."""
+    """Exit when the desktop wrapper ends, so no backend or temporary file is left behind.
+
+    os._exit skips atexit handlers, so the temporary folders are removed here first.
+    """
     if os.name != "nt" or parent_pid <= 0:
         return
     import ctypes
@@ -55,7 +79,10 @@ def watch_parent(parent_pid: int) -> None:
         return
     try:
         ctypes.windll.kernel32.WaitForSingleObject(handle, 0xFFFFFFFF)
-        os._exit(0)
+        try:
+            remove_temp_dirs()
+        finally:
+            os._exit(0)
     finally:
         ctypes.windll.kernel32.CloseHandle(handle)
 
@@ -247,7 +274,7 @@ def download_to_temp(url: str, timeout: int = URL_TIMEOUT, max_bytes: int = URL_
     """Fetch a remote binary into a private temp dir. Returns (path, tempdir)."""
     if len(url) > 2048:
         raise FetchError("url_too_long")
-    tempdir = tempfile.mkdtemp(prefix="reversesuite-dl-")
+    tempdir = _private_temp_dir("reversesuite-dl-")
     try:
         request = urllib.request.Request(url, headers=URL_HEADERS)
         with urllib.request.urlopen(request, timeout=timeout) as response:
@@ -1406,7 +1433,7 @@ def serve(root: Optional[Path] = None, token: Optional[str] = None, port: int = 
                                  make_handler(token, root, workers, rate_limit, allow_private_urls))
     if upload_parent is not None:
         Path(upload_parent).mkdir(parents=True, exist_ok=True)
-    upload_dir = tempfile.mkdtemp(prefix="reversesuite-up-", dir=str(upload_parent) if upload_parent else None)
+    upload_dir = _private_temp_dir("reversesuite-up-", str(upload_parent) if upload_parent else None)
     server.upload_dir = upload_dir
     atexit.register(shutil.rmtree, upload_dir, True)
     thread = threading.Thread(target=server.serve_forever, daemon=True)

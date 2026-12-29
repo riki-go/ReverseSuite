@@ -21,7 +21,7 @@ Detection is magic-byte based, so a renamed file is still classified correctly.
 ## 1. Installation
 
 1. **Remove old versions** - Settings > Apps > Installed apps > search `ReverseSuite` > Uninstall
-2. **Install** - open `ReverseSuite_0.7.0_x64_en-US.msi` and follow the wizard
+2. **Install** - open `ReverseSuite_0.7.1_x64_en-US.msi` and follow the wizard
 3. **Launch** - Start menu > type `ReverseSuite` > Enter
 
 > The MSI is not code-signed. If SmartScreen warns, choose **More info** > **Run anyway**.
