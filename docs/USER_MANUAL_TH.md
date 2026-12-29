@@ -19,7 +19,7 @@ ReverseSuite คือเครื่องมือวิเคราะห์�
 ## 🛠️ ส่วนที่ 1: การติดตั้ง (Installation)
 
 1. **ถอนตัวเก่า (ถ้ามี)** — Settings → Apps → Installed apps → ค้นหา `ReverseSuite` → Uninstall
-2. **ติดตั้งตัวใหม่** — ดับเบิ้ลคลิก `ReverseSuite_0.3.0_x64_en-US.msi` (อยู่ในโฟลเดอร์แพ็กเกจแจกจ่าย)
+2. **ติดตั้งตัวใหม่** — ดับเบิ้ลคลิก `ReverseSuite_0.7.0_x64_en-US.msi` (อยู่ในโฟลเดอร์แพ็กเกจแจกจ่าย)
 3. **เปิดโปรแกรม** — กด Start → พิมพ์ `ReverseSuite` → เปิดแอป
 
 > ถ้า Windows SmartScreen เตือน ให้กด **More info** → **Run anyway** (ไฟล์ยังไม่ได้ซื้อ certificate จาก CA)

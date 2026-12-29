@@ -41,7 +41,7 @@ file format and reading bytes.
 - **Deterministic output** — same input, same JSON, sorted and hashed
 - **No cloud, no telemetry** — local API bound to `127.0.0.1` with a per-session token
 
-> Status: `v0.5.0` — feature set frozen for user testing. 192 unit tests, 0 network calls.
+> Status: `v0.7.0` — 329 unit tests, 0 network calls.
 
 ---
 
@@ -154,7 +154,7 @@ skills/         validated skill registry (reversesuite, winremote)
 | Disassembly | Capstone |
 | API | `http.server` on `127.0.0.1`, bearer token per session |
 | Desktop | Tauri v2 (Rust) + PyInstaller sidecar |
-| Tests | `unittest`, 196 cases, byte-exact fixture generators; plus `tests/e2e_ui.py` (Playwright) for the UI |
+| Tests | `unittest`, 329 cases, byte-exact fixture generators; plus `tests/e2e_ui.py` (Playwright) for the UI |
 
 ---
 

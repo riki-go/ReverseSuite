@@ -1,4 +1,4 @@
 """Version constants that participate in canonical output."""
 SCHEMA_VERSION = "1.0.0"
-APP_VERSION = "0.6.1"
+APP_VERSION = "0.7.0"
 ENGINE_BUILD_ID = "m5-0.2.1"
